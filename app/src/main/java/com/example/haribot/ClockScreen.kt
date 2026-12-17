@@ -26,6 +26,8 @@ private val INK = Color(0xFF2E3A46)
 private val INK_SOFT = Color(0xFF6B7987)
 private val SUN_RED = Color(0xFFD23B3B)
 private val SAT_BLUE = Color(0xFF2F6FD0)
+// 꺼진 세그먼트: 아주 옅게 비쳐 보이게
+private val SEG_OFF = Color(0x142E3A46)
 
 // 듣기가 꺼져 있을 때 보여 주는 탁상 달력 시계. 누르면 onTap(하리 얼굴로 바뀌며 듣기 시작)
 @Composable
@@ -66,23 +68,36 @@ fun ClockScreen(onTap: () -> Unit) {
                 modifier = Modifier.weight(0.56f).fillMaxHeight().padding(end = 24.dp),
                 verticalArrangement = Arrangement.Center
             ) {
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(
-                        text = "%d:%02d".format(h12, minute),
-                        color = INK, fontFamily = mono, fontWeight = FontWeight.Light,
-                        fontSize = sizeOf(h * 0.34f), maxLines = 1, softWrap = false
-                    )
-                    Column(modifier = Modifier.padding(start = 12.dp, bottom = h * 0.04f)) {
-                        Text(if (h24 < 12) "오전" else "오후", color = INK, fontSize = sizeOf(h * 0.06f))
-                        Text("%02d".format(second), color = INK_SOFT, fontFamily = mono, fontSize = sizeOf(h * 0.09f))
+                // 시각: 디지털 시계(7세그먼트) 숫자. 칸 폭에 맞춰 크기를 정해 잘리지 않게 한다
+                val timeText = "%2d:%02d".format(h12, minute)
+                val dateText = "${year}년 ${month}월 ${today}일 ${arrayOf("일", "월", "화", "수", "목", "금", "토")[cal.get(Calendar.DAY_OF_WEEK) - 1]}요일"
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val availW = maxWidth
+                    // 초 숫자는 시각 높이의 0.36배, 그 사이 간격은 0.08배
+                    val secRatio = 0.36f
+                    val need = SevenSeg.textWidth(timeText) + secRatio * SevenSeg.textWidth("00") + 0.08f
+                    val digitH = minOf(h * 0.42f, availW / need)
+                    Column {
+                        Row(verticalAlignment = Alignment.Bottom) {
+                            SevenSegText(timeText, digitH, INK, SEG_OFF)
+                            Column(modifier = Modifier.padding(start = digitH * 0.08f)) {
+                                Text(
+                                    if (h24 < 12) "오전" else "오후", color = INK,
+                                    fontSize = sizeOf(digitH * 0.13f), maxLines = 1, softWrap = false,
+                                    modifier = Modifier.padding(bottom = digitH * 0.05f)
+                                )
+                                SevenSegText("%02d".format(second), digitH * secRatio, INK_SOFT, SEG_OFF)
+                            }
+                        }
+                        // 시각과 날짜 사이 가는 선
+                        Box(Modifier.fillMaxWidth().padding(vertical = h * 0.03f).height(2.dp).background(INK_SOFT.copy(alpha = 0.5f)))
+                        // 날짜도 칸 폭을 넘지 않게 글자 크기를 줄인다(글자 하나 폭을 대략 0.9배로 잡는다)
+                        Text(
+                            text = dateText, color = INK, maxLines = 1, softWrap = false,
+                            fontSize = sizeOf(minOf(h * 0.075f, availW / (dateText.length * 0.9f)))
+                        )
                     }
                 }
-                // 시각과 날짜 사이 가는 선
-                Box(Modifier.fillMaxWidth().padding(vertical = h * 0.03f).height(2.dp).background(INK_SOFT.copy(alpha = 0.5f)))
-                Text(
-                    text = "${year}년 ${month}월 ${today}일 ${arrayOf("일", "월", "화", "수", "목", "금", "토")[cal.get(Calendar.DAY_OF_WEEK) - 1]}요일",
-                    color = INK, fontSize = sizeOf(h * 0.075f), maxLines = 1
-                )
                 Text(
                     text = "화면을 누르면 하리가 들어요",
                     color = INK_SOFT, fontSize = sizeOf(h * 0.035f),
