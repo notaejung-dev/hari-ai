@@ -76,7 +76,9 @@ class MainActivity : ComponentActivity() {
             if (perms[Manifest.permission.RECORD_AUDIO] == true) startWakeWordListening()
         }
 
-        voiceManager = GeminiVoiceManager(this) { isSpeaking ->
+        voiceManager = GeminiVoiceManager(this, onTtsStatus = { message ->
+            runOnUiThread { statusText.value = message }
+        }) { isSpeaking ->
             runOnUiThread {
                 if (isSpeaking) {
                     robotState.value = RobotState.SPEAKING
@@ -167,6 +169,11 @@ class MainActivity : ComponentActivity() {
                                     label = { Text("Gemini API 키") },
                                     singleLine = true
                                 )
+                                TextButton(onClick = {
+                                    voiceManager.speak("안녕하세요, 하리예요. 제 목소리가 들리시나요?")
+                                }) {
+                                    Text("목소리 테스트")
+                                }
                                 TextButton(onClick = {
                                     calendarManager.connect { _, message ->
                                         runOnUiThread { voiceManager.speak(message) }

@@ -20,6 +20,8 @@ enum class VoicePreset(val label: String, val pitch: Float, val speed: Float) {
 
 class GeminiVoiceManager(
     private val context: Context,
+    // 음성 합성 준비 상태를 알려 주는 콜백
+    private val onTtsStatus: (String) -> Unit = {},
     private val onSpeakingChanged: (Boolean) -> Unit
 ) {
     private val client = OkHttpClient()
@@ -29,13 +31,24 @@ class GeminiVoiceManager(
     init {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.KOREAN
+                val langResult = tts?.setLanguage(Locale.KOREAN)
+                if (langResult == TextToSpeech.LANG_MISSING_DATA ||
+                    langResult == TextToSpeech.LANG_NOT_SUPPORTED
+                ) {
+                    onTtsStatus("한국어 음성이 없어요. 설정에서 음성 데이터를 설치해 주세요")
+                } else {
+                    onTtsStatus("목소리 준비 완료")
+                }
                 applyVoicePreset(currentPreset)
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) { onSpeakingChanged(true) }
                     override fun onDone(id: String?) { onSpeakingChanged(false) }
                     override fun onError(id: String?) { onSpeakingChanged(false) }
                 })
+                // 준비되면 인사해서 목소리가 나오는지 바로 알 수 있게 한다
+                speak("안녕하세요, 하리예요. 헤이 하리라고 불러 보세요.")
+            } else {
+                onTtsStatus("음성 합성 초기화에 실패했어요")
             }
         }
     }
