@@ -5,6 +5,7 @@ import android.content.Intent
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Scope
 import okhttp3.Call
 import okhttp3.Callback
@@ -42,7 +43,7 @@ class GoogleCalendarManager(private val activity: Activity) {
             .authorize(request)
             .addOnSuccessListener { result -> handleResult(result) }
             .addOnFailureListener { e ->
-                onResult(false, "구글 연결에 실패했어요: ${e.message}")
+                onResult(false, "구글 연결에 실패했어요. ${explain(e)}")
             }
     }
 
@@ -54,8 +55,21 @@ class GoogleCalendarManager(private val activity: Activity) {
                 .getAuthorizationResultFromIntent(data)
             handleResult(result)
         } catch (e: Exception) {
-            pendingCallback?.invoke(false, "구글 연결이 취소됐어요.")
+            // 왜 실패했는지 오류 코드로 알려 준다(취소만이 아니라 등록 문제일 수도 있다)
+            pendingCallback?.invoke(false, "구글 연결이 안 됐어요. ${explain(e)} (결과 $resultCode)")
         }
+    }
+
+    // 구글 오류 코드를 쉬운 말로 바꾼다
+    private fun explain(e: Exception): String {
+        val code = (e as? ApiException)?.statusCode ?: return "(${e.javaClass.simpleName}: ${e.message})"
+        val reason = when (code) {
+            10 -> "구글 클라우드 콘솔에 이 앱(패키지 이름·SHA-1)이 등록되지 않았거나 다르게 등록됐어요"
+            16, 12501 -> "권한 화면이 닫혔어요. 테스트 사용자로 등록되지 않은 계정이거나 직접 취소한 경우예요"
+            7 -> "인터넷 연결을 확인해 주세요"
+            else -> "구글 오류"
+        }
+        return "$reason (코드 $code)"
     }
 
     // 토큰을 받았는지 확인하고 콜백을 부른다
