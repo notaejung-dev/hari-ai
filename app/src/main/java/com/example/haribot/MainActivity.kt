@@ -24,6 +24,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 class MainActivity : ComponentActivity() {
 
@@ -33,6 +36,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var memory: ConversationMemory
     private lateinit var calendarManager: GoogleCalendarManager
     private val tiltDegrees = mutableStateOf(0f)
+    // 화면 아래에 보여 주는 상태 문구(들은 말·오류 확인용)
+    private val statusText = mutableStateOf("헤이 하리라고 불러 보세요")
     private var toneGenerator: ToneGenerator? = null
     private var speechRecognizer: SpeechRecognizer? = null
 
@@ -54,6 +59,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         robotState = mutableStateOf(RobotState.IDLE)
+        hideSystemBars()
         val eyeX = mutableStateOf(0f)
         val eyeY = mutableStateOf(0f)
         val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
@@ -134,6 +140,12 @@ class MainActivity : ComponentActivity() {
                     onFaceTap = { startCommandListening() }
                 )
 
+                Text(
+                    text = statusText.value,
+                    color = Color(0x99FFFFFF),
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
+                )
+
                 TextButton(
                     onClick = { showSettings = true },
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
@@ -201,6 +213,7 @@ class MainActivity : ComponentActivity() {
             override fun onResults(results: Bundle?) {
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val heard = matches?.firstOrNull()?.trim() ?: ""
+                if (heard.isNotBlank()) statusText.value = "들은 말: $heard"
 
                 if (isCommandMode) {
                     isCommandMode = false
@@ -234,6 +247,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onError(error: Int) {
+                statusText.value = "음성 인식 오류 코드: $error"
                 if (isCommandMode) {
                     isCommandMode = false
                     robotState.value = RobotState.IDLE
@@ -393,9 +407,24 @@ class MainActivity : ComponentActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    // 상태 표시줄과 작업표시줄을 숨겨 얼굴만 보이게 한다
+    private fun hideSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityActive = true
+        hideSystemBars()
         if (::motionSensor.isInitialized) motionSensor.start()
         startWakeWordListening()
     }
