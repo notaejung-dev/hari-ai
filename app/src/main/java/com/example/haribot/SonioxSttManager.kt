@@ -20,13 +20,21 @@ class SonioxSttManager(
     private val onPartial: (String) -> Unit,
     // 한 문장이 끝났을 때 완성된 문장
     private val onUtterance: (String) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    // 연결이 예기치 않게 끊겼을 때(다시 연결하라고 알림)
+    private val onDisconnected: () -> Unit = {}
 ) {
     private val client = OkHttpClient()
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
     @Volatile private var running = false
     private val finalText = StringBuilder()
+    // 하리가 말하는 동안 true: 연결은 유지하고 마이크 소리 대신 무음을 보낸다(다시 연결하는 시간 절약)
+    @Volatile var muted = false
+        set(value) {
+            if (field != value) synchronized(finalText) { finalText.setLength(0) }
+            field = value
+        }
 
     // 웹소켓 연결과 마이크 녹음을 시작한다
     @SuppressLint("MissingPermission")
@@ -59,8 +67,18 @@ class SonioxSttManager(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!running) return
                 onStatus("Soniox 연결 실패: ${t.message}")
                 running = false
+                onDisconnected()
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                // 우리가 끊은 게 아니면 다시 연결하도록 알린다
+                if (!running) return
+                running = false
+                onStatus("Soniox 연결이 끊겼어요 ($code)")
+                onDisconnected()
             }
         })
     }
@@ -80,10 +98,12 @@ class SonioxSttManager(
         record.startRecording()
         Thread {
             val buffer = ByteArray(3200)
+            val silence = ByteArray(3200)
             while (running) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read > 0) {
-                    webSocket.send(buffer.toByteString(0, read))
+                    // 말하는 중에는 하리 자신의 목소리를 듣지 않도록 무음을 보낸다
+                    webSocket.send((if (muted) silence else buffer).toByteString(0, read))
                 }
             }
         }.start()
@@ -98,6 +118,8 @@ class SonioxSttManager(
                 return
             }
             val tokens = json.optJSONArray("tokens") ?: return
+            // 말하는 중에 들어온 글자는 버린다
+            if (muted) return
             val partial = StringBuilder()
             var endpoint = false
             for (i in 0 until tokens.length()) {

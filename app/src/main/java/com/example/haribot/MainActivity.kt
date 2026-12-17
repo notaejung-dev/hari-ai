@@ -54,6 +54,40 @@ class MainActivity : ComponentActivity() {
     private var isActivityActive = false
     private var currentApiKey: String = ""
     private lateinit var robotState: MutableState<RobotState>
+    // 말할 때 입 크기(0~1, -1이면 일정하게 움직임)
+    private val mouthLevel = mutableStateOf(0f)
+    // 리액션·재연결 타이머 전용(듣기용 mainHandler를 비울 때 같이 지워지지 않게 따로 둔다)
+    private val reactionHandler = Handler(Looper.getMainLooper())
+    // 제미나이에 보낸 요청 번호: 새 요청이 오면 이전 대답은 버린다
+    private var requestSeq = 0
+    // 말을 마친 뒤 잠깐 보여 줄 표정(대답 뒤엔 웃고, 오류 뒤엔 시무룩)
+    private var afterSpeakFace = RobotState.HAPPY
+    // 마지막으로 얼굴을 본 시각과 마지막으로 무언가 반응한 시각(잠들기 판단용)
+    private var lastFaceSeenAt = 0L
+    private var lastActivityAt = System.currentTimeMillis()
+    // 호출만 하고 명령을 안 하면 8초 뒤 듣기를 끝낸다
+    private val commandTimeout = Runnable {
+        if (awaitingCommand) {
+            awaitingCommand = false
+            if (robotState.value == RobotState.LISTENING) robotState.value = RobotState.IDLE
+            statusText.value = "헤이 하리라고 불러 보세요"
+        }
+    }
+    // 음성 인식 다시 연결(여러 번 겹쳐 예약되지 않게 하나의 작업으로 둔다)
+    private val reconnectSoniox = Runnable { startSoniox() }
+    // 3분 동안 얼굴도 말도 없으면 잠든다
+    private val sleepCheck = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            if (robotState.value == RobotState.IDLE &&
+                now - lastActivityAt > SLEEP_AFTER_MS && now - lastFaceSeenAt > SLEEP_AFTER_MS
+            ) {
+                robotState.value = RobotState.SLEEPING
+                statusText.value = "쿨쿨… 부르거나 화면을 누르면 깨요"
+            }
+            reactionHandler.postDelayed(this, 15_000)
+        }
+    }
 
     private val powerReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -88,10 +122,15 @@ class MainActivity : ComponentActivity() {
                 if (isSpeaking) {
                     robotState.value = RobotState.SPEAKING
                     stopListeningSafe()
-                    sonioxStt?.stop()
+                    // 연결은 끊지 않고 마이크만 잠시 막는다(하리 목소리를 다시 듣지 않게)
+                    sonioxStt?.muted = true
                 } else if (sonioxApiKey.isNotBlank()) {
-                    robotState.value = RobotState.IDLE
-                    mainHandler.postDelayed({ startSoniox() }, 300)
+                    // 말이 끝나면 잠깐 표정을 보여 주고 바로 다시 듣는다
+                    showBriefFace(afterSpeakFace, 900)
+                    afterSpeakFace = RobotState.HAPPY
+                    markActivity()
+                    reactionHandler.postDelayed({ sonioxStt?.muted = false }, 250)
+                    if (sonioxStt == null) startSoniox()
                 } else if (pendingCommandAfterSpeak) {
                     // "네, 부르셨나요?" 뒤에는 명령을 듣는다
                     pendingCommandAfterSpeak = false
@@ -104,13 +143,16 @@ class MainActivity : ComponentActivity() {
         }
 
         voiceManager.apiKey = currentApiKey
+        // 제미나이 음성의 소리 크기를 입 모양에 넘긴다
+        voiceManager.onMouthLevel = { level -> runOnUiThread { mouthLevel.value = level } }
 
-        faceTracker = FaceTracker(this, this) { x, y ->
+        faceTracker = FaceTracker(this, this, onFacePosition = { x, y ->
             runOnUiThread {
                 eyeX.value = x
                 eyeY.value = y
+                onFaceSeen()
             }
-        }
+        })
 
         // 기울기·흔들림·회전 반응을 연결한다
         toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 60)
@@ -143,6 +185,8 @@ class MainActivity : ComponentActivity() {
             var showSettings by remember { mutableStateOf(false) }
             var apiKeyInput by remember { mutableStateOf(currentApiKey) }
             var sonioxKeyInput by remember { mutableStateOf(sonioxApiKey) }
+            // 연결 확인 결과(설정 창에 표시)
+            var testResult by remember { mutableStateOf("") }
             var selectedVoice by remember {
                 mutableStateOf(runCatching { VoicePreset.valueOf(prefs.getString("voice", VoicePreset.CALM_WOMAN.name)!!) }.getOrDefault(VoicePreset.CALM_WOMAN))
             }
@@ -153,7 +197,8 @@ class MainActivity : ComponentActivity() {
                     eyeTargetX = eyeX.value,
                     eyeTargetY = eyeY.value,
                     tiltDegrees = tiltDegrees.value,
-                    onFaceTap = { startCommandListening() }
+                    mouthLevel = mouthLevel.value,
+                    onFaceTap = { onFaceTapped() }
                 )
 
                 Text(
@@ -191,6 +236,24 @@ class MainActivity : ComponentActivity() {
                                     voiceManager.speak("안녕하세요, 하리예요. 제 목소리가 들리시나요?")
                                 }) {
                                     Text("목소리 테스트")
+                                }
+                                // 제미나이 대화·음성이 실제로 되는지 확인한다(입력한 키로 바로 시험)
+                                TextButton(onClick = {
+                                    testResult = "확인 중…"
+                                    voiceManager.apiKey = apiKeyInput.trim()
+                                    voiceManager.testConnection { result ->
+                                        runOnUiThread {
+                                            testResult = result
+                                            statusText.value = result
+                                            val ok = result.contains("대화 정상")
+                                            voiceManager.speak(if (ok) "제미나이 연결이 잘 돼요." else "제미나이 연결에 문제가 있어요. 화면의 오류를 확인해 주세요.")
+                                        }
+                                    }
+                                }) {
+                                    Text("제미나이 연결 확인")
+                                }
+                                if (testResult.isNotBlank()) {
+                                    Text(testResult, style = MaterialTheme.typography.bodySmall)
                                 }
                                 TextButton(onClick = {
                                     calendarManager.connect { _, message ->
@@ -254,16 +317,11 @@ class MainActivity : ComponentActivity() {
                         restartWakeWordWithDelay(400)
                     }
                 } else {
-                    val normalized = heard.replace(" ", "")
-                    val wakeWords = listOf("헤이하리", "해이하리", "에이하리", "하리야")
-                    val matchedWake = wakeWords.firstOrNull { normalized.contains(it) }
+                    // 쉼표·마침표가 섞여도 호출어를 찾는다
+                    val wake = WakeWord.match(heard)
 
-                    if (matchedWake != null) {
-                        val afterWake = heard
-                            .replace("헤이 하리", "")
-                            .replace("헤이하리", "")
-                            .replace("하리야", "")
-                            .trim()
+                    if (wake != null) {
+                        val afterWake = wake.command
 
                         if (afterWake.length >= 2) processUserCommand(afterWake)
                         else {
@@ -313,16 +371,18 @@ class MainActivity : ComponentActivity() {
     // 세게 흔들리면 어지러운 표정과 소리로 반응한다
     private fun reactToShake() {
         if (robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING) return
+        markActivity()
         robotState.value = RobotState.DIZZY
         toneGenerator?.startTone(ToneGenerator.TONE_PROP_NACK, 350)
         val phrases = listOf("어지러워요, 살살 흔들어 주세요.", "우와, 빙글빙글 돌아요.", "깜짝이야, 어지러워요.")
         mainHandler.postDelayed({ voiceManager.speak(phrases.random()) }, 380)
     }
 
-    // 갑자기 빠르게 돌리면 놀란 소리로 반응한다
+    // 갑자기 빠르게 돌리면 놀란 표정과 소리로 반응한다
     private fun reactToSpin() {
         if (robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING) return
-        robotState.value = RobotState.DIZZY
+        markActivity()
+        robotState.value = RobotState.SURPRISED
         toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
         mainHandler.postDelayed({ voiceManager.speak("우와, 세상이 빙글 돌아요.") }, 230)
     }
@@ -388,58 +448,159 @@ class MainActivity : ComponentActivity() {
         sonioxStt = SonioxSttManager(
             apiKey = sonioxApiKey,
             onPartial = { partial ->
-                runOnUiThread { statusText.value = "듣는 중: $partial" }
+                runOnUiThread {
+                    statusText.value = "듣는 중: $partial"
+                    markActivity()
+                }
             },
             onUtterance = { utterance ->
                 runOnUiThread { handleUtterance(utterance) }
             },
             onStatus = { message ->
                 runOnUiThread { statusText.value = message }
+            },
+            // 연결이 끊기면 3초 뒤 다시 연결한다
+            onDisconnected = {
+                runOnUiThread {
+                    statusText.value = "음성 인식 연결이 끊겨 다시 연결해요"
+                    reactionHandler.removeCallbacks(reconnectSoniox)
+                    reactionHandler.postDelayed(reconnectSoniox, 3000)
+                }
             }
         )
+        // 하리가 말하는 중에 다시 연결되면 마이크를 막은 채로 시작한다
+        sonioxStt?.muted = robotState.value == RobotState.SPEAKING
         sonioxStt?.start()
     }
 
     // Soniox가 인식한 한 문장을 처리한다
     private fun handleUtterance(utterance: String) {
-        statusText.value = "들은 말: $utterance"
+        markActivity()
         if (awaitingCommand) {
+            // 호출 뒤에 한 말은 호출어 없이도 명령으로 받는다
             awaitingCommand = false
-            processUserCommand(utterance)
+            reactionHandler.removeCallbacks(commandTimeout)
+            statusText.value = "들은 말: $utterance"
+            processUserCommand(WakeWord.match(utterance)?.command?.ifBlank { null } ?: utterance)
             return
         }
-        val normalized = utterance.replace(" ", "")
-        val wakeWords = listOf("헤이하리", "해이하리", "에이하리", "하리야")
-        val matched = wakeWords.firstOrNull { normalized.contains(it) }
-        if (matched != null) {
-            val afterWake = utterance
-                .replace("헤이 하리", "").replace("헤이하리", "")
-                .replace("하리야", "").trim()
-            if (afterWake.length >= 2) {
-                processUserCommand(afterWake)
-            } else {
-                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
-                robotState.value = RobotState.LISTENING
-                statusText.value = "네, 말씀하세요"
-                awaitingCommand = true
-            }
+        val wake = WakeWord.match(utterance)
+        if (wake == null) {
+            // 호출어가 없으면 넘기되, 넘겼다는 걸 화면에 보여 준다
+            statusText.value = "들은 말: $utterance (호출어가 없어 넘겼어요)"
+            return
+        }
+        statusText.value = "들은 말: $utterance"
+        if (wake.command.length >= 2) {
+            processUserCommand(wake.command)
+        } else {
+            startAwaitingCommand()
         }
     }
 
+    // 호출어만 들었을 때: 효과음 + 귀 기울이는 표정으로 명령을 기다린다
+    private fun startAwaitingCommand() {
+        toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        robotState.value = RobotState.LISTENING
+        statusText.value = "네, 말씀하세요"
+        awaitingCommand = true
+        reactionHandler.removeCallbacks(commandTimeout)
+        reactionHandler.postDelayed(commandTimeout, 8000)
+    }
+
     private fun processUserCommand(userSpeech: String) {
+        val id = ++requestSeq
         if (MediaCommandHandler.handleCommand(this, userSpeech)) {
             voiceManager.speak("네, 바로 재생할게요.")
-        } else {
-            robotState.value = RobotState.THINKING
-            val history = memory.loadTurns()
-            voiceManager.askGemini(currentApiKey, userSpeech, history, memory.loadProfile()) { reply ->
-                // 대화 차례를 저장해 다음에도 이어지게 한다
-                memory.addTurn("user", userSpeech)
-                memory.addTurn("model", reply)
-                maybeUpdateProfile()
-                runOnUiThread { voiceManager.speak(reply) }
-            }
+            return
         }
+        robotState.value = RobotState.THINKING
+        statusText.value = "생각 중… (${voiceManager.chatModel})"
+        val startedAt = System.currentTimeMillis()
+        var spokeAny = false
+        val history = memory.loadTurns()
+        // 대답을 문장 단위로 받아 오는 대로 바로 읽는다(전체를 기다리지 않아 빠르다)
+        voiceManager.beginStream()
+        voiceManager.askGeminiStreaming(
+            userSpeech, history, memory.loadProfile(),
+            onSentence = { sentence ->
+                runOnUiThread {
+                    if (id != requestSeq) return@runOnUiThread
+                    if (!spokeAny) {
+                        spokeAny = true
+                        val sec = (System.currentTimeMillis() - startedAt) / 100 / 10.0
+                        statusText.value = "하리: $sentence (첫 대답 ${sec}초)"
+                    } else {
+                        statusText.value = "하리: $sentence"
+                    }
+                    voiceManager.enqueueSentence(sentence)
+                }
+            },
+            onDone = { reply, error ->
+                runOnUiThread {
+                    if (id != requestSeq) return@runOnUiThread
+                    if (error != null) {
+                        // 오류 코드와 내용을 화면에 그대로 보여 주고 짧게 알린다
+                        statusText.value = error
+                        afterSpeakFace = RobotState.SAD
+                        robotState.value = RobotState.SAD
+                        if (!spokeAny) voiceManager.enqueueSentence("제미나이 연결에 문제가 있어요. 화면의 오류를 확인해 주세요.")
+                    } else if (!reply.isNullOrBlank()) {
+                        // 대화 차례를 저장해 다음에도 이어지게 한다
+                        memory.addTurn("user", userSpeech)
+                        memory.addTurn("model", reply)
+                        maybeUpdateProfile()
+                    }
+                    voiceManager.endStream()
+                    // 읽을 문장이 하나도 없었으면 생각하는 표정에서 빠져나온다
+                    if (!spokeAny && error == null) {
+                        statusText.value = "제미나이가 빈 대답을 보냈어요 (${voiceManager.chatModel})"
+                        showBriefFace(RobotState.SAD, 1200)
+                    }
+                }
+            }
+        )
+    }
+
+    // 화면을 누르면: 자고 있으면 깨고, 아니면 바로 명령을 듣는다
+    private fun onFaceTapped() {
+        val wasSleeping = robotState.value == RobotState.SLEEPING
+        markActivity()
+        if (wasSleeping) return
+        if (robotState.value == RobotState.SPEAKING) {
+            // 말하는 중에 누르면 말을 멈춘다
+            voiceManager.stop()
+            return
+        }
+        if (sonioxApiKey.isNotBlank()) startAwaitingCommand() else startCommandListening()
+    }
+
+    // 얼굴이 보일 때마다 호출: 한동안 없다가 나타나면 반가워한다
+    private fun onFaceSeen() {
+        val now = System.currentTimeMillis()
+        val awayLong = lastFaceSeenAt == 0L || now - lastFaceSeenAt > 10_000
+        lastFaceSeenAt = now
+        if (awayLong && (robotState.value == RobotState.IDLE || robotState.value == RobotState.SLEEPING)) {
+            lastActivityAt = now
+            showBriefFace(RobotState.HAPPY, 1500)
+        }
+    }
+
+    // 무언가 반응이 있었다고 기록하고, 자고 있었으면 깨운다
+    private fun markActivity() {
+        lastActivityAt = System.currentTimeMillis()
+        if (robotState.value == RobotState.SLEEPING) {
+            showBriefFace(RobotState.SURPRISED, 700)
+            statusText.value = "깼어요! 헤이 하리라고 불러 보세요"
+        }
+    }
+
+    // 잠깐 어떤 표정을 보여 주고 평소 표정으로 돌아간다(그 사이 다른 상태가 되면 그대로 둔다)
+    private fun showBriefFace(face: RobotState, durationMs: Long) {
+        robotState.value = face
+        reactionHandler.postDelayed({
+            if (robotState.value == face) robotState.value = RobotState.IDLE
+        }, durationMs)
     }
 
     private fun startWakeWordListening() {
@@ -526,6 +687,9 @@ class MainActivity : ComponentActivity() {
         hideSystemBars()
         if (::motionSensor.isInitialized) motionSensor.start()
         if (sonioxApiKey.isNotBlank()) startSoniox() else startWakeWordListening()
+        lastActivityAt = System.currentTimeMillis()
+        reactionHandler.removeCallbacks(sleepCheck)
+        reactionHandler.postDelayed(sleepCheck, 15_000)
     }
 
     override fun onPause() {
@@ -533,6 +697,8 @@ class MainActivity : ComponentActivity() {
         isActivityActive = false
         if (::motionSensor.isInitialized) motionSensor.stop()
         sonioxStt?.stop()
+        sonioxStt = null
+        reactionHandler.removeCallbacksAndMessages(null)
         stopListeningSafe()
     }
 
@@ -544,5 +710,10 @@ class MainActivity : ComponentActivity() {
         toneGenerator?.release()
         voiceManager.shutdown()
         speechRecognizer?.destroy()
+    }
+
+    companion object {
+        // 이 시간 동안 아무 반응이 없으면 잠든다
+        private const val SLEEP_AFTER_MS = 3 * 60 * 1000L
     }
 }
