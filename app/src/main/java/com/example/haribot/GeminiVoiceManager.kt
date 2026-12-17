@@ -98,6 +98,7 @@ class GeminiVoiceManager(
             .build()
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                onTtsStatus("제미나이 음성 실패, 삼성 음성으로 말해요")
                 tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
             }
 
@@ -108,8 +109,10 @@ class GeminiVoiceManager(
                         .getJSONObject(0).getJSONObject("content")
                         .getJSONArray("parts").getJSONObject(0)
                         .getJSONObject("inlineData").getString("data")
+                    onTtsStatus("제미나이 음성으로 말해요")
                     playPcm(Base64.decode(data, Base64.DEFAULT))
                 } catch (_: Exception) {
+                    onTtsStatus("제미나이 음성 실패, 삼성 음성으로 말해요")
                     tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
                 }
             }
