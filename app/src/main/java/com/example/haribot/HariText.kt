@@ -188,6 +188,23 @@ object HariText {
             .take(3)
             .joinToString(" ")
 
+    // 달력 한 달치 칸: 일요일부터 시작하는 7칸씩, 빈 칸은 null (예: 2026년 12월은 화요일 1일)
+    fun monthCells(year: Int, month: Int): List<Int?> {
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"))
+        cal.clear()
+        cal.set(year, month - 1, 1)
+        val firstDow = cal.get(java.util.Calendar.DAY_OF_WEEK) - 1 // 0=일요일
+        val days = cal.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+        val cells = MutableList<Int?>(firstDow) { null }
+        for (d in 1..days) cells.add(d)
+        while (cells.size % 7 != 0) cells.add(null)
+        return cells
+    }
+
+    // 양력으로 날짜가 정해진 공휴일(설날·추석·부처님오신날 같은 음력 공휴일과 대체공휴일은 빠짐)
+    fun isFixedHoliday(month: Int, day: Int): Boolean =
+        (month to day) in setOf(1 to 1, 3 to 1, 5 to 5, 6 to 6, 8 to 15, 10 to 3, 10 to 9, 12 to 25)
+
     // 실시간 정보가 필요한 질문인지(이럴 때만 구글 검색을 붙여 무료 한도를 아낀다)
     fun needsSearch(speech: String): Boolean {
         val s = speech.replace(" ", "")

@@ -246,23 +246,29 @@ class MainActivity : ComponentActivity() {
             var voiceMenuOpen by remember { mutableStateOf(false) }
 
             Box(modifier = Modifier.fillMaxSize()) {
-                RobotFaceScreen(
-                    state = robotState.value,
-                    eyeTargetX = eyeX.value,
-                    eyeTargetY = eyeY.value,
-                    tiltDegrees = tiltDegrees.value,
-                    mouthLevel = mouthLevel.value,
-                    onFaceTap = { onFaceTapped() }
-                )
+                // 듣기가 꺼져 있으면 달력 시계를, 켜져 있으면 하리 얼굴을 보여 준다(Soniox 키가 있을 때)
+                val showClock = sonioxApiKey.isNotBlank() && !listeningOn.value
+                if (showClock) {
+                    ClockScreen(onTap = { onFaceTapped() })
+                } else {
+                    RobotFaceScreen(
+                        state = robotState.value,
+                        eyeTargetX = eyeX.value,
+                        eyeTargetY = eyeY.value,
+                        tiltDegrees = tiltDegrees.value,
+                        mouthLevel = mouthLevel.value,
+                        onFaceTap = { onFaceTapped() }
+                    )
+                }
 
                 Text(
                     text = statusText.value,
-                    color = Color(0x99FFFFFF),
+                    color = if (showClock) Color(0x993A4652) else Color(0x99FFFFFF),
                     modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
                 )
 
-                // 듣기가 켜졌는지 꺼졌는지 왼쪽 위에 늘 보여 준다
-                if (sonioxApiKey.isNotBlank()) {
+                // 듣는 중일 때 왼쪽 위에 표시한다(꺼져 있을 땐 시계 화면이 그 표시)
+                if (sonioxApiKey.isNotBlank() && listeningOn.value) {
                     Text(
                         text = if (listeningOn.value) "● 듣는 중 (누르면 꺼져요)" else "○ 듣기 꺼짐 (누르면 들어요)",
                         color = if (listeningOn.value) Color(0xCC66E08A) else Color(0x66FFFFFF),
@@ -274,7 +280,7 @@ class MainActivity : ComponentActivity() {
                     onClick = { showSettings = true },
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
                 ) {
-                    Text("설정", color = Color(0x66FFFFFF))
+                    Text("설정", color = if (showClock) Color(0x663A4652) else Color(0x66FFFFFF))
                 }
 
                 if (showSettings) {
