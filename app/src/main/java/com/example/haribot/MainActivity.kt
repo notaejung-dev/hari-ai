@@ -1,0 +1,370 @@
+package com.example.haribot
+
+import android.Manifest
+import android.content.*
+import android.content.pm.PackageManager
+import android.os.BatteryManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.view.WindowManager
+import android.media.AudioManager
+import android.media.ToneGenerator
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var voiceManager: GeminiVoiceManager
+    private lateinit var faceTracker: FaceTracker
+    private lateinit var motionSensor: MotionSensorManager
+    private lateinit var memory: ConversationMemory
+    private val tiltDegrees = mutableStateOf(0f)
+    private var toneGenerator: ToneGenerator? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isCommandMode = false
+    // 호출어에 응답한 뒤 다음 말을 명령으로 듣기 위한 표시
+    private var pendingCommandAfterSpeak = false
+    private var isActivityActive = false
+    private var currentApiKey: String = ""
+    private lateinit var robotState: MutableState<RobotState>
+
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            updateKeepScreenOn()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        robotState = mutableStateOf(RobotState.IDLE)
+        val eyeX = mutableStateOf(0f)
+        val eyeY = mutableStateOf(0f)
+        val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
+        currentApiKey = prefs.getString("gemini_key", "") ?: ""
+        memory = ConversationMemory(this)
+
+        val permissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { perms ->
+            if (perms[Manifest.permission.CAMERA] == true) faceTracker.start()
+            if (perms[Manifest.permission.RECORD_AUDIO] == true) startWakeWordListening()
+        }
+
+        voiceManager = GeminiVoiceManager(this) { isSpeaking ->
+            runOnUiThread {
+                if (isSpeaking) {
+                    robotState.value = RobotState.SPEAKING
+                    stopListeningSafe()
+                } else if (pendingCommandAfterSpeak) {
+                    // "네, 부르셨나요?" 뒤에는 명령을 듣는다
+                    pendingCommandAfterSpeak = false
+                    mainHandler.postDelayed({ startCommandListening() }, 400)
+                } else {
+                    robotState.value = RobotState.IDLE
+                    mainHandler.postDelayed({ startWakeWordListening() }, 600)
+                }
+            }
+        }
+
+        faceTracker = FaceTracker(this, this) { x, y ->
+            runOnUiThread {
+                eyeX.value = x
+                eyeY.value = y
+            }
+        }
+
+        // 기울기·흔들림·회전 반응을 연결한다
+        toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 60)
+        motionSensor = MotionSensorManager(
+            context = this,
+            onTilt = { x, _ ->
+                runOnUiThread { tiltDegrees.value = x * 14f }
+            },
+            onShake = { runOnUiThread { reactToShake() } },
+            onFastSpin = { runOnUiThread { reactToSpin() } }
+        )
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }
+        registerReceiver(powerReceiver, filter)
+        updateKeepScreenOn()
+        initSpeechRecognizer()
+
+        val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        if (needed.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
+            faceTracker.start()
+            startWakeWordListening()
+        } else {
+            permissionLauncher.launch(needed)
+        }
+
+        setContent {
+            var showSettings by remember { mutableStateOf(false) }
+            var apiKeyInput by remember { mutableStateOf(currentApiKey) }
+            var selectedVoice by remember {
+                mutableStateOf(runCatching { VoicePreset.valueOf(prefs.getString("voice", VoicePreset.CALM_WOMAN.name)!!) }.getOrDefault(VoicePreset.CALM_WOMAN))
+            }
+
+            Box(modifier = Modifier.fillMaxSize()) {
+                RobotFaceScreen(
+                    state = robotState.value,
+                    eyeTargetX = eyeX.value,
+                    eyeTargetY = eyeY.value,
+                    tiltDegrees = tiltDegrees.value,
+                    onFaceTap = { startCommandListening() }
+                )
+
+                TextButton(
+                    onClick = { showSettings = true },
+                    modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
+                ) {
+                    Text("설정", color = Color(0x66FFFFFF))
+                }
+
+                if (showSettings) {
+                    AlertDialog(
+                        onDismissRequest = { showSettings = false },
+                        title = { Text("하리 설정") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                OutlinedTextField(
+                                    value = apiKeyInput,
+                                    onValueChange = { apiKeyInput = it },
+                                    label = { Text("Gemini API 키") },
+                                    singleLine = true
+                                )
+                                TextButton(onClick = { memory.clear() }) {
+                                    Text("대화 기억 지우기")
+                                }
+                                Text("목소리 선택", style = MaterialTheme.typography.labelLarge)
+                                VoicePreset.values().forEach { preset ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        RadioButton(
+                                            selected = selectedVoice == preset,
+                                            onClick = { selectedVoice = preset }
+                                        )
+                                        Text(preset.label)
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                currentApiKey = apiKeyInput.trim()
+                                prefs.edit()
+                                    .putString("gemini_key", currentApiKey)
+                                    .putString("voice", selectedVoice.name)
+                                    .apply()
+                                voiceManager.applyVoicePreset(selectedVoice)
+                                showSettings = false
+                            }) { Text("저장") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showSettings = false }) { Text("닫기") }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun initSpeechRecognizer() {
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val heard = matches?.firstOrNull()?.trim() ?: ""
+
+                if (isCommandMode) {
+                    isCommandMode = false
+                    if (heard.isNotBlank()) processUserCommand(heard)
+                    else {
+                        robotState.value = RobotState.IDLE
+                        restartWakeWordWithDelay(400)
+                    }
+                } else {
+                    val normalized = heard.replace(" ", "")
+                    val wakeWords = listOf("헤이하리", "해이하리", "에이하리", "하리야")
+                    val matchedWake = wakeWords.firstOrNull { normalized.contains(it) }
+
+                    if (matchedWake != null) {
+                        val afterWake = heard
+                            .replace("헤이 하리", "")
+                            .replace("헤이하리", "")
+                            .replace("하리야", "")
+                            .trim()
+
+                        if (afterWake.length >= 2) processUserCommand(afterWake)
+                        else {
+                            robotState.value = RobotState.LISTENING
+                            pendingCommandAfterSpeak = true
+                            voiceManager.speak("네, 부르셨나요?")
+                        }
+                    } else {
+                        restartWakeWordWithDelay(300)
+                    }
+                }
+            }
+
+            override fun onError(error: Int) {
+                if (isCommandMode) {
+                    isCommandMode = false
+                    robotState.value = RobotState.IDLE
+                }
+                restartWakeWordWithDelay(500)
+            }
+
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+    }
+
+    // 세게 흔들리면 어지러운 표정과 소리로 반응한다
+    private fun reactToShake() {
+        if (robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING) return
+        robotState.value = RobotState.DIZZY
+        toneGenerator?.startTone(ToneGenerator.TONE_PROP_NACK, 350)
+        val phrases = listOf("어지러워요, 살살 흔들어 주세요.", "우와, 빙글빙글 돌아요.", "깜짝이야, 어지러워요.")
+        mainHandler.postDelayed({ voiceManager.speak(phrases.random()) }, 380)
+    }
+
+    // 갑자기 빠르게 돌리면 놀란 소리로 반응한다
+    private fun reactToSpin() {
+        if (robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING) return
+        robotState.value = RobotState.DIZZY
+        toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
+        mainHandler.postDelayed({ voiceManager.speak("우와, 세상이 빙글 돌아요.") }, 230)
+    }
+
+    // 대화가 4번 쌓일 때마다 사용자 프로필을 새로 요약해 저장한다
+    private fun maybeUpdateProfile() {
+        val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
+        val count = prefs.getInt("turn_count", 0) + 1
+        prefs.edit().putInt("turn_count", count).apply()
+        if (count % 4 != 0) return
+        voiceManager.updateProfile(currentApiKey, memory.loadProfile(), memory.loadTurns()) { profile ->
+            memory.saveProfile(profile)
+        }
+    }
+
+    private fun processUserCommand(userSpeech: String) {
+        if (MediaCommandHandler.handleCommand(this, userSpeech)) {
+            voiceManager.speak("네, 바로 재생할게요.")
+        } else {
+            robotState.value = RobotState.THINKING
+            val history = memory.loadTurns()
+            voiceManager.askGemini(currentApiKey, userSpeech, history, memory.loadProfile()) { reply ->
+                // 대화 차례를 저장해 다음에도 이어지게 한다
+                memory.addTurn("user", userSpeech)
+                memory.addTurn("model", reply)
+                maybeUpdateProfile()
+                runOnUiThread { voiceManager.speak(reply) }
+            }
+        }
+    }
+
+    private fun startWakeWordListening() {
+        if (!isActivityActive) return
+        if (robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        isCommandMode = false
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            restartWakeWordWithDelay(1000)
+        }
+    }
+
+    private fun startCommandListening() {
+        isCommandMode = true
+        robotState.value = RobotState.LISTENING
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+        }
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            isCommandMode = false
+            robotState.value = RobotState.IDLE
+        }
+    }
+
+    private fun stopListeningSafe() {
+        mainHandler.removeCallbacksAndMessages(null)
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+    }
+
+    private fun restartWakeWordWithDelay(delayMs: Long) {
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.postDelayed({ startWakeWordListening() }, delayMs)
+    }
+
+    private fun updateKeepScreenOn() {
+        val status = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val plugged = status?.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1) ?: -1
+        val isCharging = plugged == BatteryManager.BATTERY_PLUGGED_AC ||
+                         plugged == BatteryManager.BATTERY_PLUGGED_USB ||
+                         plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
+
+        if (isCharging) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityActive = true
+        if (::motionSensor.isInitialized) motionSensor.start()
+        startWakeWordListening()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isActivityActive = false
+        if (::motionSensor.isInitialized) motionSensor.stop()
+        stopListeningSafe()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isActivityActive = false
+        stopListeningSafe()
+        unregisterReceiver(powerReceiver)
+        toneGenerator?.release()
+        voiceManager.shutdown()
+        speechRecognizer?.destroy()
+    }
+}
