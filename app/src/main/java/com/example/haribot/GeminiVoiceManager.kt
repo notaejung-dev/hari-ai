@@ -90,8 +90,6 @@ class GeminiVoiceManager(
         private set
     // 이 키로 쓸 수 있는 모델 이름들(검색 모델을 고를 때 쓴다)
     @Volatile private var availableModels: List<String> = emptyList()
-    // 목록에는 있지만 이 키로는 404가 나 검색에 못 쓰는 모델(앱이 켜져 있는 동안 기억)
-    private val blockedSearchModels = java.util.Collections.synchronizedSet(HashSet<String>())
     // 마지막 검색이 어떻게 됐는지 화면에 보여 줄 문구(검색 안 한 요청이면 빈 값)
     @Volatile var lastSearchNote: String = ""
         private set
@@ -472,12 +470,6 @@ class GeminiVoiceManager(
                         if (!res.isSuccessful) {
                             val raw = res.body?.string() ?: ""
                             if (searching) {
-                                if (res.code == 404 && model != chatModel) {
-                                    // 2.5 모델이 목록에는 있어도 이 키로는 못 쓰는 경우: 대화 모델로 다시 검색한다
-                                    blockedSearchModels.add(model)
-                                    onTtsStatus("검색 모델 $model 못 씀(404) → $chatModel 로 다시 검색")
-                                    return@use
-                                }
                                 // 검색이 안 되면(한도·등급 제한 등) 검색 없이 평소처럼 답한다. 오류 내용을 그대로 남긴다
                                 lastSearchNote = "검색 실패 ${res.code} ($model): ${errorMessage(raw).take(120)} → 검색 없이 대답"
                                 onTtsStatus(lastSearchNote)
@@ -535,12 +527,9 @@ class GeminiVoiceManager(
         }
     }
 
-    // 검색에 쓸 모델: 무료 등급에서 검색이 무료인 2.5 계열을 이 키가 쓸 수 있으면 그것을 쓴다.
-    // 구글이 2.5 모델을 예전 사용자에게만 열어 두어(새 키는 404), 못 쓰면 대화 모델로 검색한다.
-    // 대화 모델(3.x)은 무료 등급에서는 검색이 안 되어 오류가 나고, 결제 연결된 키에서는 한 달 5,000번까지 검색이 무료다.
-    private fun searchModel(): String =
-        listOf(SEARCH_MODEL, "gemini-2.5-flash")
-            .firstOrNull { it in availableModels && it !in blockedSearchModels } ?: chatModel
+    // 검색에 쓸 모델: 대화에 쓰는 모델(키로 받은 목록에서 자동 선택한 것)을 그대로 쓴다.
+    // 2.5 모델은 구글이 새 사용자에게 막아 두어(404 "더 이상 사용할 수 없음") 쓰지 않는다.
+    private fun searchModel(): String = chatModel
 
     // 응답 JSON에서 검색 흔적(검색어 수, 출처 수)을 꺼낸다
     private fun extractGrounding(json: String): Pair<Int, Int> = try {
@@ -555,14 +544,7 @@ class GeminiVoiceManager(
 
     // 설정의 "연결 확인"에서 검색이 되는지 한 번 시험한다(구글 무료 검색 한도를 1회 쓴다)
     private fun searchTestLine(key: String): String {
-        val model = searchModel()
-        val (code, line) = trySearch(key, model)
-        // 2.5 모델이 404면 막아 두고 대화 모델로 한 번 더 시험한다
-        if (code == 404 && model != chatModel) {
-            blockedSearchModels.add(model)
-            return line + " / " + trySearch(key, chatModel).second
-        }
-        return line
+        return trySearch(key, searchModel()).second
     }
 
     // 모델 하나로 검색을 시험한다. (응답 코드, 화면에 보일 문구)
@@ -706,8 +688,6 @@ class GeminiVoiceManager(
 
     companion object {
         private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
-        // 구글 검색 연동에 쓰는 모델: 무료 등급에서 검색이 하루 500회까지 무료인 모델(2026-12 요금표)
-        const val SEARCH_MODEL = "gemini-2.5-flash-lite"
         // Soniox 음성 합성 기본 모델(키로 받은 목록이 있으면 그중 가장 새 모델을 쓴다)
         private const val DEFAULT_SONIOX_TTS = "tts-rt-v2"
         // 받아 올 소리의 표본 빈도(Hz)

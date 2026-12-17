@@ -899,7 +899,7 @@ class MainActivity : ComponentActivity() {
         private const val AUTO_OFF_MS = 60_000L
         // 하리가 생각하는 동안 이 시간 안에 이어서 한 말은 앞말과 합친다
         private const val MERGE_WINDOW_MS = 8_000L
-        // 하루 검색 한도: 구글 무료 한도(2.5 모델 하루 500회, 3.x 모델 한 달 5,000회)보다 낮게 잡아 검색 요금이 나가지 않게 한다
+        // 하루 검색 한도: 구글 무료 한도(결제 연결 키의 3.x 모델 한 달 5,000회)보다 낮게 잡아 검색 요금이 나가지 않게 한다
         private const val DAILY_SEARCH_LIMIT = 100
         // 처음 설치했을 때 기본 지역(설정에서 바꿀 수 있다)
         private const val DEFAULT_REGION = "경상북도 구미시"

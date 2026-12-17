@@ -111,7 +111,8 @@ class SentenceSplitter(private val onSentence: (String) -> Unit) {
 // 쓸 수 있는 제미나이 모델 목록에서 대화용·음성용 모델을 고르는 도구
 object ModelPicker {
     // 대화 모델을 못 고를 때 쓰는 기본값 (2026-12 기준 종료 예고가 없는 모델)
-    const val DEFAULT_CHAT = "gemini-2.5-flash-lite"
+    // 모델 목록을 못 받았을 때 쓰는 대화 모델(2.5는 새 사용자에게 막혀 3.x로)
+    const val DEFAULT_CHAT = "gemini-3.1-flash-lite"
     const val DEFAULT_TTS = "gemini-3.8-flash-lite-tts"
 
     // 이름에서 버전 숫자(예: 3.8)를 읽는다
@@ -132,8 +133,9 @@ object ModelPicker {
     ).firstOrNull()
 
     // 대화용: 빠른 flash 계열 중 음성·이미지 전용이 아닌 것
+    // 2.x 모델은 목록에 남아 있어도 새 사용자에게는 막혀 있어(404) 고르지 않는다
     fun pickChat(names: List<String>): String? = best(names.filter { n ->
-        n.startsWith("gemini-") && n.contains("flash") &&
+        n.startsWith("gemini-") && !n.startsWith("gemini-2.") && n.contains("flash") &&
             listOf("tts", "image", "audio", "live", "embedding", "native", "computer", "robotics")
                 .none { n.contains(it) }
     })
