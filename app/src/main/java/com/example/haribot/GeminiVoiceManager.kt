@@ -527,9 +527,9 @@ class GeminiVoiceManager(
         }
     }
 
-    // 검색에 쓸 모델: 대화에 쓰는 모델(키로 받은 목록에서 자동 선택한 것)을 그대로 쓴다.
-    // 2.5 모델은 구글이 새 사용자에게 막아 두어(404 "더 이상 사용할 수 없음") 쓰지 않는다.
-    private fun searchModel(): String = chatModel
+    // 검색에 쓸 모델: 태정님이 고른 gemini-3.8-flash로 고정한다(구글 모델 안내에 검색 연동 지원으로 나옴).
+    // 대화는 따로 자동 선택한 모델을 그대로 쓴다.
+    private fun searchModel(): String = SEARCH_MODEL
 
     // 응답 JSON에서 검색 흔적(검색어 수, 출처 수)을 꺼낸다
     private fun extractGrounding(json: String): Pair<Int, Int> = try {
@@ -687,6 +687,8 @@ class GeminiVoiceManager(
     }
 
     companion object {
+        // 검색 연동에 쓰는 모델(태정님 지정)
+        const val SEARCH_MODEL = "gemini-3.8-flash"
         private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
         // Soniox 음성 합성 기본 모델(키로 받은 목록이 있으면 그중 가장 새 모델을 쓴다)
         private const val DEFAULT_SONIOX_TTS = "tts-rt-v2"
