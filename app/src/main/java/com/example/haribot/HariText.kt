@@ -177,3 +177,52 @@ object PcmDecoder {
         (b[o].toInt() and 0xff) or ((b[o + 1].toInt() and 0xff) shl 8) or
             ((b[o + 2].toInt() and 0xff) shl 16) or ((b[o + 3].toInt() and 0xff) shl 24)
 }
+
+// 위치와 시간에 관한 글자 처리(화면·기기 없이도 확인할 수 있게 따로 둔다)
+object HariText {
+    // 주소 조각을 "경상북도 구미시 OO동"처럼 이어 붙인다(빈 칸·중복은 뺀다)
+    fun placeName(admin: String?, locality: String?, subLocality: String?, thoroughfare: String?): String =
+        listOf(admin, locality, subLocality, thoroughfare)
+            .mapNotNull { it?.trim()?.ifBlank { null } }
+            .distinct()
+            .take(3)
+            .joinToString(" ")
+
+    // 실시간 정보가 필요한 질문인지(이럴 때만 구글 검색을 붙여 무료 한도를 아낀다)
+    fun needsSearch(speech: String): Boolean {
+        val s = speech.replace(" ", "")
+        return Regex(
+            "검색|찾아봐|찾아줘|알아봐|날씨|기온|미세먼지|비와|비오|눈와|눈오|우산|뉴스|소식|요즘|최근|최신|" +
+                "주가|주식|환율|코스피|비트코인|경기결과|몇대몇|이겼|졌어|순위|개봉|상영|영업시간|문열|휴무|" +
+                "교통|막혀|도로|기름값|유가|로또|당첨번호"
+        ).containsMatchIn(s)
+    }
+
+    // "지금 몇 시야", "오늘 며칠이야", "무슨 요일이야" 같은 질문이면 태블릿 시계로 바로 답한다.
+    // 제미나이를 거치지 않으니 빠르고, 예전 대화에 나온 시각과 헷갈릴 일이 없다. 해당 없으면 null
+    fun timeAnswer(speech: String, nowMillis: Long = System.currentTimeMillis()): String? {
+        val s = speech.replace(" ", "")
+        val askTime = Regex("몇시|몇분|지금시간|현재시간|시간알려|시간이몇|시간좀").containsMatchIn(s)
+        val askDate = Regex("며칠|몇일|몇월|날짜|오늘이몇").containsMatchIn(s)
+        val askDay = Regex("무슨요일|몇요일|요일이").containsMatchIn(s)
+        // "몇 시에 만나" 같은 문장이 아니라 지금 시각을 묻는 경우만
+        val aboutNow = Regex("지금|현재|오늘|몇시야|몇시예요|몇시에요|몇시지|몇시니|며칠이|몇일이|요일이야|요일이지|날짜").containsMatchIn(s)
+        if (!aboutNow || (!askTime && !askDate && !askDay)) return null
+        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"), java.util.Locale.KOREAN)
+        cal.timeInMillis = nowMillis
+        val month = cal.get(java.util.Calendar.MONTH) + 1
+        val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
+        val dow = arrayOf("일", "월", "화", "수", "목", "금", "토")[cal.get(java.util.Calendar.DAY_OF_WEEK) - 1]
+        val h24 = cal.get(java.util.Calendar.HOUR_OF_DAY)
+        val min = cal.get(java.util.Calendar.MINUTE)
+        val ampm = if (h24 < 12) "오전" else "오후"
+        val h12 = if (h24 % 12 == 0) 12 else h24 % 12
+        val time = if (min == 0) "$ampm ${h12}시" else "$ampm ${h12}시 ${min}분"
+        val date = "${month}월 ${day}일 ${dow}요일"
+        return when {
+            askTime && (askDate || askDay) -> "오늘은 $date, 지금은 ${time}이에요."
+            askTime -> "지금은 ${time}이에요."
+            else -> "오늘은 ${date}이에요."
+        }
+    }
+}

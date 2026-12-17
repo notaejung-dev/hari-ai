@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.lerp
 import kotlinx.coroutines.delay
@@ -33,43 +34,35 @@ enum class RobotState {
     IDLE, LISTENING, THINKING, SPEAKING, SLEEPING, DIZZY, HAPPY, SURPRISED, SAD
 }
 
-// 화면 배경색(눈을 파내는 데에도 같은 색을 쓴다)
-private val BG = Color(0xFF0A0E14)
+// 화면 배경색: 눈이 또렷하게 보이도록 거의 검정(눈 모양을 깎는 데에도 같은 색을 쓴다)
+private val BG = Color(0xFF040607)
+// 하리의 눈·입 색: 민트색 한 가지로 통일한다
+private val MINT = Color(0xFF3BE3C4)
+// 잘 때는 같은 민트를 어둡게
+private val MINT_DIM = Color(0xFF1C7566)
 
-// 상태별 눈 모양 목표값
+// 상태별 눈 모양 목표값(값이 부드럽게 바뀌면서 눈 모양이 변형된다)
 private data class EyeShape(
-    val open: Float,   // 눈 높이 배율
-    val width: Float,  // 눈 너비 배율
-    val smile: Float,  // 0~1: 아래를 둥글게 파서 웃는 눈(^^)
-    val droop: Float,  // 0~1: 바깥쪽 위를 깎아 처진 눈(시무룩)
-    val lookX: Float,  // 상태가 주는 시선 쏠림(가로)
-    val lookY: Float,  // 상태가 주는 시선 쏠림(세로)
-    val squint: Float, // 오른쪽 눈만 가늘게(생각할 때)
-    val cheek: Float   // 볼 홍조 진하기
+    val open: Float,    // 눈 높이 배율
+    val width: Float,   // 눈 너비 배율
+    val topCut: Float,  // 0~0.6: 눈 위쪽을 깎는 정도(걱정·시무룩·생각)
+    val tilt: Float,    // 깎는 선의 기울기(도). 양수면 바깥쪽이 내려가 처진 눈, 음수면 안쪽이 내려감
+    val smile: Float,   // 0~1: 아래를 둥글게 파서 초승달 웃는 눈
+    val lookX: Float,   // 상태가 주는 시선 쏠림(가로)
+    val lookY: Float,   // 상태가 주는 시선 쏠림(세로)
+    val squint: Float   // 오른쪽 눈만 작게(생각할 때)
 )
 
 private fun shapeOf(state: RobotState) = when (state) {
     RobotState.IDLE -> EyeShape(1f, 1f, 0f, 0f, 0f, 0f, 0f, 0f)
-    RobotState.LISTENING -> EyeShape(1.15f, 1.05f, 0f, 0f, 0f, -0.15f, 0f, 0.15f)
-    RobotState.THINKING -> EyeShape(0.9f, 0.95f, 0f, 0f, 0.6f, -0.75f, 0.35f, 0f)
-    RobotState.SPEAKING -> EyeShape(1f, 1f, 0.28f, 0f, 0f, 0f, 0f, 0.35f)
-    RobotState.SLEEPING -> EyeShape(0.12f, 1.05f, 0f, 0f, 0f, 0.4f, 0f, 0f)
+    RobotState.LISTENING -> EyeShape(1.08f, 1.04f, 0f, 0f, 0f, 0f, -0.1f, 0f)
+    RobotState.THINKING -> EyeShape(0.9f, 1f, 0.22f, -10f, 0f, 0.6f, -0.7f, 0.2f)
+    RobotState.SPEAKING -> EyeShape(1f, 1.02f, 0f, 0f, 0.12f, 0f, 0f, 0f)
+    RobotState.SLEEPING -> EyeShape(1f, 1f, 0f, 0f, 0f, 0f, 0.3f, 0f)
     RobotState.DIZZY -> EyeShape(1f, 1f, 0f, 0f, 0f, 0f, 0f, 0f)
-    RobotState.HAPPY -> EyeShape(1f, 1.08f, 0.6f, 0f, 0f, -0.1f, 0f, 0.7f)
-    RobotState.SURPRISED -> EyeShape(1.3f, 0.85f, 0f, 0f, 0f, -0.2f, 0f, 0f)
-    RobotState.SAD -> EyeShape(0.8f, 1f, 0f, 0.55f, 0f, 0.45f, 0f, 0f)
-}
-
-private fun colorOf(state: RobotState) = when (state) {
-    RobotState.IDLE -> Color(0xFF4FC3F7)
-    RobotState.LISTENING -> Color(0xFF69F0AE)
-    RobotState.THINKING -> Color(0xFFB388FF)
-    RobotState.SPEAKING -> Color(0xFF40C4FF)
-    RobotState.SLEEPING -> Color(0xFF546E7A)
-    RobotState.DIZZY -> Color(0xFFFFD54F)
-    RobotState.HAPPY -> Color(0xFF64FFDA)
-    RobotState.SURPRISED -> Color(0xFFFFB74D)
-    RobotState.SAD -> Color(0xFF5C8DBF)
+    RobotState.HAPPY -> EyeShape(1f, 1.06f, 0f, 0f, 0.72f, 0f, -0.15f, 0f)
+    RobotState.SURPRISED -> EyeShape(1.18f, 1.08f, 0f, 0f, 0f, 0f, -0.15f, 0f)
+    RobotState.SAD -> EyeShape(0.9f, 1.06f, 0.3f, 16f, 0f, 0f, 0.45f, 0f)
 }
 
 @Composable
@@ -86,15 +79,24 @@ fun RobotFaceScreen(
     val shape = shapeOf(state)
     val currentState by rememberUpdatedState(state)
 
-    // 표정이 바뀔 때 통통 튀듯 자연스럽게 변하도록 스프링 애니메이션을 쓴다
-    val bouncy = spring<Float>(dampingRatio = 0.55f, stiffness = 260f)
-    val open by animateFloatAsState(shape.open, bouncy, label = "open")
-    val widthMul by animateFloatAsState(shape.width, bouncy, label = "width")
-    val smile by animateFloatAsState(shape.smile, tween(260), label = "smile")
-    val droop by animateFloatAsState(shape.droop, tween(300), label = "droop")
-    val squint by animateFloatAsState(shape.squint, tween(250), label = "squint")
-    val cheek by animateFloatAsState(shape.cheek, tween(400), label = "cheek")
-    val color by animateColorAsState(colorOf(state), tween(350), label = "color")
+    // 눈 모양이 말랑하게 변형되도록 스프링 애니메이션으로 값을 바꾼다
+    val morph = spring<Float>(dampingRatio = 0.62f, stiffness = 220f)
+    val open by animateFloatAsState(shape.open, morph, label = "open")
+    val widthMul by animateFloatAsState(shape.width, morph, label = "width")
+    val topCut by animateFloatAsState(shape.topCut, morph, label = "topCut")
+    val tilt by animateFloatAsState(shape.tilt, morph, label = "tilt")
+    val smile by animateFloatAsState(shape.smile, morph, label = "smile")
+    val squint by animateFloatAsState(shape.squint, morph, label = "squint")
+    val color by animateColorAsState(
+        if (state == RobotState.SLEEPING) MINT_DIM else MINT, tween(500), label = "color"
+    )
+
+    // 표정이 바뀌는 순간 눈이 살짝 찌그러졌다가 통 튀어 돌아온다
+    val squash = remember { Animatable(1f) }
+    LaunchedEffect(state) {
+        squash.snapTo(0.82f)
+        squash.animateTo(1f, spring(dampingRatio = 0.38f, stiffness = 420f))
+    }
 
     // 가만히 있을 때 가끔 두리번거리는 시선
     val glanceX = remember { Animatable(0f) }
@@ -105,11 +107,11 @@ fun RobotFaceScreen(
             if (currentState == RobotState.IDLE || currentState == RobotState.LISTENING) {
                 val tx = Random.nextFloat() * 0.6f - 0.3f
                 val ty = Random.nextFloat() * 0.3f - 0.15f
-                launch { glanceX.animateTo(tx, tween(120)) }
-                glanceY.animateTo(ty, tween(120))
+                launch { glanceX.animateTo(tx, tween(140)) }
+                glanceY.animateTo(ty, tween(140))
                 delay(Random.nextLong(400, 1200))
-                launch { glanceX.animateTo(0f, tween(220)) }
-                glanceY.animateTo(0f, tween(220))
+                launch { glanceX.animateTo(0f, tween(240)) }
+                glanceY.animateTo(0f, tween(240))
             }
         }
     }
@@ -132,18 +134,9 @@ fun RobotFaceScreen(
             repeat(times) {
                 runCatching {
                     blink.animateTo(1f, tween(70))
-                    blink.animateTo(0f, tween(110))
+                    blink.animateTo(0f, tween(120))
                 }
                 delay(90)
-            }
-        }
-    }
-    // 표정이 바뀌는 순간 한 번 깜빡여 "알아챘다"는 느낌을 준다
-    LaunchedEffect(state) {
-        if (state != RobotState.SLEEPING && state != RobotState.DIZZY) {
-            runCatching {
-                blink.animateTo(1f, tween(60))
-                blink.animateTo(0f, tween(130))
             }
         }
     }
@@ -165,7 +158,7 @@ fun RobotFaceScreen(
     val fallbackMouth by inf.animateFloat(
         0.15f, 0.8f, infiniteRepeatable(tween(170), RepeatMode.Reverse), label = "fallbackMouth"
     )
-    // 입 벌림: 제미나이 음성이면 실제 소리 크기, 기기 음성이면 일정한 움직임
+    // 입 벌림: 소리 크기를 알면 그대로, 모르면 일정한 움직임
     val mouthTarget = when {
         state != RobotState.SPEAKING -> 0f
         mouthLevel < 0f -> fallbackMouth
@@ -184,31 +177,34 @@ fun RobotFaceScreen(
         rotate(degrees = tiltDegrees + wobble, pivot = center) {
             val w = size.width
             val h = size.height
-            val ew = w * 0.16f * widthMul
-            val ehBase = h * 0.34f * (1f + breath * 0.025f)
-            val spacing = w * 0.22f
-            val gx = gazeX * (w * 0.05f)
+            // 큰 동그란 눈: 화면 크기에 맞춰 지름을 정한다
+            val d = min(w * 0.2f, h * 0.42f)
+            val sq = squash.value
+            val ew = d * 1.05f * widthMul * (1f + (1f - sq) * 0.45f)
+            val ehBase = d * 0.95f * (1f + breath * 0.02f)
+            val spacing = w * 0.2f
+            val gx = gazeX * (w * 0.045f)
             val gy = gazeY * (h * 0.05f)
-            val eyeY = h * 0.42f + gy - breath * h * 0.006f
-            val blinkMul = 1f - blink.value * 0.92f
-            val stroke = h * 0.02f
+            val eyeY = h * 0.43f + gy - breath * h * 0.005f
+            val blinkMul = 1f - blink.value * 0.93f
+            val stroke = h * 0.022f
 
             when (state) {
                 RobotState.DIZZY -> {
                     // 빙글빙글 소용돌이 눈
                     listOf(-1, 1).forEach { side ->
-                        drawSpiral(Offset(w / 2f + side * spacing + gx, eyeY), ew * 0.5f, spin * side, color, stroke)
+                        drawSpiral(Offset(w / 2f + side * spacing + gx, eyeY), ew * 0.45f, spin * side, color, stroke)
                     }
                 }
                 RobotState.SLEEPING -> {
-                    // 감은 눈: 아래로 둥근 곡선
+                    // 감은 눈: 아래로 둥근 굵은 곡선
                     listOf(-1, 1).forEach { side ->
                         val cx = w / 2f + side * spacing + gx
                         drawArc(
-                            color = color, startAngle = 15f, sweepAngle = 150f, useCenter = false,
-                            topLeft = Offset(cx - ew / 2f, eyeY - h * 0.05f),
-                            size = Size(ew, h * 0.08f),
-                            style = Stroke(width = stroke, cap = StrokeCap.Round)
+                            color = color, startAngle = 20f, sweepAngle = 140f, useCenter = false,
+                            topLeft = Offset(cx - ew * 0.4f, eyeY - h * 0.06f),
+                            size = Size(ew * 0.8f, h * 0.1f),
+                            style = Stroke(width = stroke * 1.3f, cap = StrokeCap.Round)
                         )
                     }
                 }
@@ -216,24 +212,13 @@ fun RobotFaceScreen(
                     listOf(-1, 1).forEach { side ->
                         val cx = w / 2f + side * spacing + gx
                         val squintMul = if (side == 1) 1f - squint else 1f
-                        val eh = max(ehBase * open * blinkMul * squintMul, h * 0.014f)
-                        drawEye(cx, eyeY, ew, eh, color, smile, droop, side, gx, gy)
+                        val eh = max(ehBase * open * blinkMul * squintMul * sq, h * 0.02f)
+                        drawFlatEye(cx, eyeY, ew, eh, color, topCut, tilt, smile, side)
                     }
                 }
             }
 
-            // 볼 홍조(웃을 때·말할 때)
-            if (cheek > 0.02f) {
-                listOf(-1, 1).forEach { side ->
-                    drawOval(
-                        color = Color(0xFFFF7FA8).copy(alpha = 0.3f * cheek),
-                        topLeft = Offset(w / 2f + side * spacing * 1.2f - ew * 0.45f + gx * 0.6f, eyeY + ehBase * 0.45f),
-                        size = Size(ew * 0.9f, h * 0.05f)
-                    )
-                }
-            }
-
-            drawMouth(state, Offset(w / 2f + gx * 0.3f, h * 0.74f + gy * 0.2f), w, h, color, mouthOpen, phase, stroke)
+            drawMouth(state, Offset(w / 2f + gx * 0.3f, h * 0.77f + gy * 0.2f), w, h, color, mouthOpen, phase, stroke)
 
             // 생각 중: 오른쪽 위에 점 세 개가 차례로 커졌다 작아진다
             if (state == RobotState.THINKING) {
@@ -241,8 +226,8 @@ fun RobotFaceScreen(
                     val pulse = ((sin((phase - i * 0.2f) * 2f * PI) + 1.0) / 2.0).toFloat()
                     drawCircle(
                         color = color.copy(alpha = 0.4f + 0.6f * pulse),
-                        radius = h * 0.012f * (0.7f + 0.6f * pulse),
-                        center = Offset(w / 2f + spacing + ew * 0.9f + i * w * 0.03f, eyeY - ehBase * 0.62f - i * h * 0.03f)
+                        radius = h * 0.014f * (0.7f + 0.6f * pulse),
+                        center = Offset(w / 2f + spacing + ew * 0.75f + i * w * 0.03f, eyeY - ehBase * 0.6f - i * h * 0.03f)
                     )
                 }
             }
@@ -252,7 +237,7 @@ fun RobotFaceScreen(
                 for (i in 0..2) {
                     val p = (zPhase + i / 3f) % 1f
                     val s = h * (0.025f + 0.03f * p)
-                    val x = w / 2f + spacing + ew * 0.6f + p * w * 0.05f
+                    val x = w / 2f + spacing + ew * 0.5f + p * w * 0.05f
                     val y = eyeY - h * 0.06f - p * h * 0.22f
                     val z = Path().apply {
                         moveTo(x, y); lineTo(x + s, y); lineTo(x, y + s); lineTo(x + s, y + s)
@@ -267,47 +252,31 @@ fun RobotFaceScreen(
     }
 }
 
-// 눈 하나: 빛 번짐, 위아래 색 변화, 반짝이 두 개, 웃는 눈·처진 눈 모양까지 그린다
-private fun DrawScope.drawEye(
+// 눈 하나: 테두리 없는 민트색 타원을 그리고, 위를 비스듬히 깎거나 아래를 파서 표정을 만든다
+private fun DrawScope.drawFlatEye(
     cx: Float, cy: Float, ew: Float, eh: Float, color: Color,
-    smile: Float, droop: Float, side: Int, gx: Float, gy: Float
+    topCut: Float, tilt: Float, smile: Float, side: Int
 ) {
     val left = cx - ew / 2f
     val top = cy - eh / 2f
-    val r = min(ew, eh) * 0.48f
-    // 은은한 빛 번짐
-    for (i in 1..2) {
-        val pad = ew * 0.06f * i
-        drawRoundRect(
-            color = color.copy(alpha = 0.08f),
-            topLeft = Offset(left - pad, top - pad),
-            size = Size(ew + pad * 2, eh + pad * 2),
-            cornerRadius = CornerRadius(r + pad, r + pad)
-        )
-    }
-    // 눈 본체: 위는 밝고 아래로 갈수록 진하다
-    drawRoundRect(
-        brush = Brush.verticalGradient(listOf(lerp(color, Color.White, 0.35f), color), startY = top, endY = top + eh),
-        topLeft = Offset(left, top),
-        size = Size(ew, eh),
-        cornerRadius = CornerRadius(r, r)
-    )
-    // 반짝이: 시선 반대쪽으로 살짝 움직여 입체감을 준다
-    if (eh > ew * 0.35f) {
-        val hx = -gx * 0.08f
-        val hy = -gy * 0.08f
-        drawCircle(Color.White.copy(alpha = 0.85f), radius = ew * 0.12f, center = Offset(cx - ew * 0.17f + hx, top + eh * 0.28f + hy))
-        drawCircle(Color.White.copy(alpha = 0.55f), radius = ew * 0.055f, center = Offset(cx + ew * 0.14f + hx, top + eh * 0.45f + hy))
-    }
-    // 웃는 눈: 아래쪽을 배경색 타원으로 파낸다
-    if (smile > 0.01f) {
-        drawOval(BG, topLeft = Offset(cx - ew * 0.8f, top + eh - eh * smile * 0.85f), size = Size(ew * 1.6f, eh * 1.2f))
-    }
-    // 처진 눈: 바깥쪽 위를 비스듬히 깎는다
-    if (droop > 0.01f) {
-        val py = top + droop * eh * 0.35f
-        rotate(degrees = side * 20f, pivot = Offset(cx, py)) {
-            drawRect(BG, topLeft = Offset(cx - ew * 1.2f, py - eh * 1.5f), size = Size(ew * 2.4f, eh * 1.5f))
+    val pad = ew * 0.05f
+    // 깎는 도형이 옆 눈을 건드리지 않게 이 눈 자리 안에서만 그린다
+    clipRect(left - pad, top - pad, left + ew + pad, top + eh + pad) {
+        drawOval(color, topLeft = Offset(left, top), size = Size(ew, eh))
+        // 위쪽 깎기: 걱정·시무룩하면 바깥쪽이 처지고, 생각할 땐 안쪽이 내려간다
+        if (topCut > 0.01f) {
+            val py = top + topCut * eh
+            rotate(degrees = side * tilt, pivot = Offset(cx, py)) {
+                drawRect(BG, topLeft = Offset(cx - ew * 1.5f, py - eh * 2f), size = Size(ew * 3f, eh * 2f))
+            }
+        }
+        // 아래쪽 파기: 많이 팔수록 초승달 모양 웃는 눈이 된다
+        if (smile > 0.01f) {
+            drawOval(
+                BG,
+                topLeft = Offset(cx - ew * 0.78f, top + eh - eh * smile * 0.82f),
+                size = Size(ew * 1.56f, eh * 1.3f)
+            )
         }
     }
 }

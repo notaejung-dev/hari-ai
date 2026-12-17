@@ -36,7 +36,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var faceTracker: FaceTracker
     private lateinit var motionSensor: MotionSensorManager
     private lateinit var memory: ConversationMemory
-    private lateinit var calendarManager: GoogleCalendarManager
+    // 태블릿 위치를 지역 이름으로 바꿔 하리에게 알려 준다
+    private lateinit var locationHelper: LocationHelper
     private var sonioxStt: SonioxSttManager? = null
     private var sonioxApiKey: String = ""
     // 호출 뒤 명령을 기다리는 중인지 표시
@@ -124,13 +125,15 @@ class MainActivity : ComponentActivity() {
         currentApiKey = prefs.getString("gemini_key", "") ?: ""
         sonioxApiKey = prefs.getString("soniox_key", "") ?: ""
         memory = ConversationMemory(this)
-        calendarManager = GoogleCalendarManager(this)
+        locationHelper = LocationHelper(this)
 
         val permissionLauncher = registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) { perms ->
             if (perms[Manifest.permission.CAMERA] == true) faceTracker.start()
             if (perms[Manifest.permission.RECORD_AUDIO] == true) startWakeWordListening()
+            // 위치 권한을 받으면 바로 지금 있는 곳을 읽는다
+            if (perms[Manifest.permission.ACCESS_COARSE_LOCATION] == true) refreshLocation()
         }
 
         voiceManager = GeminiVoiceManager(this, onTtsStatus = { message ->
@@ -220,10 +223,12 @@ class MainActivity : ComponentActivity() {
         updateKeepScreenOn()
         initSpeechRecognizer()
 
-        val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+        // 위치 권한은 대략적인 위치(시·구 정도)만 받는다
+        val needed = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA, Manifest.permission.ACCESS_COARSE_LOCATION)
         if (needed.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
             faceTracker.start()
             startWakeWordListening()
+            refreshLocation()
         } else {
             permissionLauncher.launch(needed)
         }
@@ -297,7 +302,7 @@ class MainActivity : ComponentActivity() {
                                 OutlinedTextField(
                                     value = regionInput,
                                     onValueChange = { regionInput = it },
-                                    label = { Text("사는 지역 (예: 경상북도 구미시)") },
+                                    label = { Text("사는 지역 (태블릿 위치를 못 읽을 때 사용)") },
                                     singleLine = true
                                 )
                                 // Soniox 목소리 고르기(고르면 바로 그 목소리로 들어 볼 수 있다)
@@ -348,13 +353,6 @@ class MainActivity : ComponentActivity() {
                                 }
                                 if (testResult.isNotBlank()) {
                                     Text(testResult, style = MaterialTheme.typography.bodySmall)
-                                }
-                                TextButton(onClick = {
-                                    calendarManager.connect { _, message ->
-                                        runOnUiThread { voiceManager.speak(message) }
-                                    }
-                                }) {
-                                    Text("구글 캘린더 연결")
                                 }
                                 TextButton(onClick = { memory.clear() }) {
                                     Text("대화 기억 지우기")
@@ -486,46 +484,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // "12월 24일 오후 2시에 백화점 가기 등록해줘" 같은 말을 해석해 캘린더에 넣는다
-    private fun tryRegisterCalendarEvent(speech: String): Boolean {
-        if (!speech.contains("등록") && !speech.contains("일정")) return false
-        val pattern = Regex("""(\d{1,2})월\s*(\d{1,2})일\s*(오전|오후)?\s*(\d{1,2})시(?:\s*(\d{1,2})분)?(?:에|로)?\s*(.+?)\s*(등록|일정)""")
-        val match = pattern.find(speech) ?: return false
-        val month = match.groupValues[1].toInt()
-        val day = match.groupValues[2].toInt()
-        var hour = match.groupValues[4].toInt()
-        if (match.groupValues[3] == "오후" && hour < 12) hour += 12
-        if (match.groupValues[3] == "오전" && hour == 12) hour = 0
-        val minute = match.groupValues[5].toIntOrNull() ?: 0
-        val title = match.groupValues[6].trim().removeSuffix("해줘").trim()
-        if (title.isBlank()) return false
-
-        val calendar = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"))
-        calendar.set(java.util.Calendar.MONTH, month - 1)
-        calendar.set(java.util.Calendar.DAY_OF_MONTH, day)
-        calendar.set(java.util.Calendar.HOUR_OF_DAY, hour)
-        calendar.set(java.util.Calendar.MINUTE, minute)
-        calendar.set(java.util.Calendar.SECOND, 0)
-        // 이미 지난 날짜면 내년으로 잡는다
-        if (calendar.timeInMillis < System.currentTimeMillis()) {
-            calendar.add(java.util.Calendar.YEAR, 1)
-        }
-        robotState.value = RobotState.THINKING
-        calendarManager.insertEvent(title, calendar.timeInMillis) { _, message ->
-            runOnUiThread { voiceManager.speak(message) }
-        }
-        return true
-    }
-
-    // 구글 권한 화면에서 돌아온 결과를 캘린더 관리자에게 넘긴다
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (::calendarManager.isInitialized) {
-            calendarManager.onActivityResult(requestCode, resultCode, data)
-        }
-    }
-
     // Soniox 음성 인식을 시작한다(키가 있을 때만)
     private fun startSoniox() {
         if (sonioxApiKey.isBlank() || !isActivityActive || !listeningOn.value) return
@@ -647,14 +605,61 @@ class MainActivity : ComponentActivity() {
         reactionHandler.postDelayed(commandTimeout, delayMs)
     }
 
+    // 태블릿 위치를 (30분에 한 번까지) 새로 읽어 하리에게 알려 준다
+    private fun refreshLocation() {
+        if (!::locationHelper.isInitialized) return
+        locationHelper.refreshIfStale { place -> voiceManager.deviceLocation = place }
+    }
+
+    // 오늘(한국 날짜) 검색한 횟수
+    private fun searchCountToday(): Int {
+        val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
+        return if (prefs.getString("search_day", "") == todayKey()) prefs.getInt("search_count", 0) else 0
+    }
+
+    // 검색 한 번을 쓴다. 하루 한도를 넘으면 false(검색하지 않는다)
+    private fun takeSearchQuota(): Boolean {
+        val used = searchCountToday()
+        if (used >= DAILY_SEARCH_LIMIT) return false
+        getSharedPreferences("hari_prefs", Context.MODE_PRIVATE).edit()
+            .putString("search_day", todayKey())
+            .putInt("search_count", used + 1)
+            .apply()
+        return true
+    }
+
+    // 한국 날짜 문자열(예: 2026-12-17). 날짜가 바뀌면 검색 횟수가 0부터 다시 센다
+    private fun todayKey(): String {
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.KOREA)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("Asia/Seoul")
+        return fmt.format(java.util.Date())
+    }
+
     private fun processUserCommand(userSpeech: String) {
         val id = ++requestSeq
         if (MediaCommandHandler.handleCommand(this, userSpeech)) {
             voiceManager.speak("네, 바로 재생할게요.")
             return
         }
+        // 지금 시각·날짜·요일 질문은 태블릿 시계로 바로 답한다(정확하고 빠르다)
+        HariText.timeAnswer(userSpeech)?.let { answer ->
+            statusText.value = "하리: $answer"
+            voiceManager.speak(answer)
+            return
+        }
+        refreshLocation()
+        // 날씨·뉴스처럼 실시간 정보가 필요하면 하루 무료 한도 안에서만 구글 검색을 붙인다
+        var useSearch = false
+        if (HariText.needsSearch(userSpeech)) {
+            if (takeSearchQuota()) {
+                useSearch = true
+            } else {
+                statusText.value = "오늘 검색은 다 썼어요(하루 ${DAILY_SEARCH_LIMIT}번). 검색 없이 대답해요"
+            }
+        }
         robotState.value = RobotState.THINKING
-        statusText.value = "생각 중… (${voiceManager.chatModel})"
+        if (useSearch) statusText.value = "검색하는 중… (오늘 ${searchCountToday()}/${DAILY_SEARCH_LIMIT}번째)"
+        else if (!statusText.value.startsWith("오늘 검색은")) statusText.value = "생각 중… (${voiceManager.chatModel})"
         val startedAt = System.currentTimeMillis()
         var spokeAny = false
         val history = memory.loadTurns()
@@ -662,6 +667,7 @@ class MainActivity : ComponentActivity() {
         voiceManager.beginStream()
         voiceManager.askGeminiStreaming(
             userSpeech, history, memory.loadProfile(),
+            useSearch = useSearch,
             onSentence = { sentence ->
                 runOnUiThread {
                     if (id != requestSeq) return@runOnUiThread
@@ -831,6 +837,7 @@ class MainActivity : ComponentActivity() {
         hideSystemBars()
         if (::motionSensor.isInitialized) motionSensor.start()
         if (sonioxApiKey.isNotBlank()) startSoniox() else startWakeWordListening()
+        refreshLocation()
         lastActivityAt = System.currentTimeMillis()
         reactionHandler.removeCallbacks(sleepCheck)
         reactionHandler.postDelayed(sleepCheck, 15_000)
@@ -861,6 +868,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         // 듣기를 켜 둔 채 말이 없으면 자동으로 끄는 시간
         private const val AUTO_OFF_MS = 60_000L
+        // 하루 검색 한도: 구글 무료 한도(하루 500회)보다 넉넉히 낮게 잡아 요금이 나가지 않게 한다
+        private const val DAILY_SEARCH_LIMIT = 100
         // 처음 설치했을 때 기본 지역(설정에서 바꿀 수 있다)
         private const val DEFAULT_REGION = "경상북도 구미시"
         // 이 시간 동안 아무 반응이 없으면 잠든다

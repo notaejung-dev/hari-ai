@@ -81,6 +81,8 @@ class GeminiVoiceManager(
     @Volatile var onSpeakFailed: () -> Unit = {}
     // 사용자가 사는 지역(설정에서 입력). 대답할 때 "여기"가 어디인지 알려 준다
     @Volatile var userRegion: String = ""
+    // 태블릿 위치로 알아낸 지금 있는 곳(못 알아내면 빈 값 → 사는 지역을 쓴다)
+    @Volatile var deviceLocation: String = ""
 
     // ---------- 모델 자동 선택 ----------
     @Volatile private var modelsForKey: String = ""
@@ -374,15 +376,26 @@ class GeminiVoiceManager(
         }
     }
 
-    private fun systemPrompt(profile: String) =
+    private fun systemPrompt(profile: String, searching: Boolean = false) =
         "너는 테이블 위 태블릿에 사는 귀여운 AI 로봇 '하리'야. 차분하고 다정한 성인 여성의 말투로 대답해. " +
             "소리 내어 읽을 대답이니 보통 한두 문장으로 짧게, 첫 문장에 핵심을 말해. 목록·기호·이모지는 쓰지 마. " +
             "지난 대화에서 알게 된 사용자의 이름, 취향, 습관, 가족, 일정 같은 정보를 기억하고 자연스럽게 활용해줘. 모르는 건 아는 척하지 마." +
             // 날짜·시간·지역을 매번 알려 준다(제미나이는 스스로 지금 시각이나 위치를 모른다)
-            "\n\n[지금] ${nowInKorea()} (한국 시간)" +
-            (if (userRegion.isNotBlank()) "\n[사용자가 사는 곳] $userRegion. '여기', '우리 동네'는 이 지역을 말해." else "") +
-            "\n날씨·뉴스·교통처럼 실시간 정보는 직접 확인할 수 없으니, 지어내지 말고 확인할 수 없다고 짧게 말해." +
+            "\n\n[지금] ${nowInKorea()} (한국 시간, 태블릿 시계 기준)" +
+            // 예전 대화에 나온 시각을 지금 시각으로 착각하지 않게 한다
+            "\n지난 대화에 나온 시각·날짜는 그때 기준이야. 지금 시각·날짜·요일은 반드시 위 [지금]만 보고 말해." +
+            placeLine() +
+            (if (searching) "\n구글 검색 결과를 바탕으로, 꼭 필요한 내용만 한두 문장으로 말해. 숫자는 출처의 값 그대로 말해."
+            else "\n날씨·뉴스·교통처럼 실시간 정보는 직접 확인할 수 없으니, 지어내지 말고 확인할 수 없다고 짧게 말해.") +
             if (profile.isNotBlank()) "\n\n[사용자에 대해 알고 있는 것]\n$profile" else ""
+
+    // 지금 있는 곳: 태블릿 위치를 먼저, 못 알아냈으면 설정의 사는 지역을 쓴다
+    private fun placeLine(): String {
+        val here = deviceLocation.ifBlank { userRegion }
+        if (here.isBlank()) return ""
+        val src = if (deviceLocation.isNotBlank()) "태블릿 위치 기준" else "사용자가 정한 사는 지역"
+        return "\n[지금 있는 곳] $here ($src). '여기', '우리 동네'는 이 지역을 말해."
+    }
 
     // 한국 시간 기준 지금 날짜·요일·시각(예: 2026년 12월 17일 목요일 오후 8시 28분)
     private fun nowInKorea(): String {
@@ -417,6 +430,8 @@ class GeminiVoiceManager(
         userMessage: String,
         history: JSONArray,
         profile: String,
+        // true면 구글 검색 연동(무료 한도가 있는 모델로)으로 실시간 정보를 찾아 답한다
+        useSearch: Boolean = false,
         onSentence: (String) -> Unit,
         onDone: (reply: String?, error: String?) -> Unit
     ) {
@@ -427,20 +442,30 @@ class GeminiVoiceManager(
         }
         chatPool.execute {
             ensureModels(key)
-            val body = JSONObject().apply {
+            var searching = useSearch
+            // 검색할 때는 검색을 붙이고, 실패하면 검색 없이 다시 만든다
+            fun makeBody() = JSONObject().apply {
                 put("systemInstruction", JSONObject().put(
-                    "parts", JSONArray().put(JSONObject().put("text", systemPrompt(profile)))
+                    "parts", JSONArray().put(JSONObject().put("text", systemPrompt(profile, searching)))
                 ))
                 put("contents", buildContents(history, userMessage))
+                if (searching) put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
             }
-            for (attempt in 0..1) {
+            for (attempt in 0..2) {
                 val full = StringBuilder()
                 val splitter = SentenceSplitter { onSentence(it) }
+                val model = if (searching) SEARCH_MODEL else chatModel
                 try {
-                    client.newCall(post("$chatModel:streamGenerateContent?alt=sse", key, body)).execute().use { res ->
+                    client.newCall(post("$model:streamGenerateContent?alt=sse", key, makeBody())).execute().use { res ->
                         if (!res.isSuccessful) {
                             val raw = res.body?.string() ?: ""
-                            if (res.code == 404 && attempt == 0) {
+                            if (searching) {
+                                // 검색이 안 되면(모델 없음·한도 초과 등) 검색 없이 평소처럼 답한다
+                                onTtsStatus("검색 실패 (${res.code}): 검색 없이 대답해요")
+                                searching = false
+                                return@use
+                            }
+                            if (res.code == 404 && attempt < 2) {
                                 // 모델이 바뀌었을 수 있으니 목록을 새로 받아 한 번 더 시도한다
                                 modelsForKey = ""
                                 ensureModels(key)
@@ -583,6 +608,8 @@ class GeminiVoiceManager(
 
     companion object {
         private const val BASE = "https://generativelanguage.googleapis.com/v1beta"
+        // 구글 검색 연동에 쓰는 모델: 무료 등급에서 검색이 하루 500회까지 무료인 모델(2026-12 요금표)
+        const val SEARCH_MODEL = "gemini-2.5-flash-lite"
         // Soniox 음성 합성 기본 모델(키로 받은 목록이 있으면 그중 가장 새 모델을 쓴다)
         private const val DEFAULT_SONIOX_TTS = "tts-rt-v2"
         // 받아 올 소리의 표본 빈도(Hz)
