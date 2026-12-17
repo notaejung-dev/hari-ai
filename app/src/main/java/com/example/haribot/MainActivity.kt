@@ -64,8 +64,6 @@ class MainActivity : ComponentActivity() {
     private var requestSeq = 0
     // 말을 마친 뒤 잠깐 보여 줄 표정(대답 뒤엔 웃고, 오류 뒤엔 시무룩)
     private var afterSpeakFace = RobotState.HAPPY
-    // 대답을 마친 뒤 호출어 없이 이어서 말할 수 있게 할지(대화 이어가기)
-    private var followUpAfterSpeak = false
     // 명령을 기다리는 시간이 끝나는 시각(말하는 중이면 조금 늘려 주기 위해 기억)
     private var awaitingUntil = 0L
     // 마지막으로 얼굴을 본 시각과 마지막으로 무언가 반응한 시각(잠들기 판단용)
@@ -81,6 +79,20 @@ class MainActivity : ComponentActivity() {
     }
     // 음성 인식 다시 연결(여러 번 겹쳐 예약되지 않게 하나의 작업으로 둔다)
     private val reconnectSoniox = Runnable { startSoniox() }
+    // 화면 탭으로 켜고 끄는 듣기 상태(켜져 있을 때만 Soniox에 연결해 요금이 나간다)
+    private val listeningOn = mutableStateOf(false)
+    // 켜 둔 채 1분 동안 아무 말이 없으면 듣기를 자동으로 끈다(요금 절약)
+    private val autoOff = object : Runnable {
+        override fun run() {
+            if (!listeningOn.value) return
+            val busy = robotState.value == RobotState.SPEAKING || robotState.value == RobotState.THINKING
+            if (busy) {
+                reactionHandler.postDelayed(this, AUTO_OFF_MS)
+            } else {
+                setListening(false, "1분 동안 말이 없어서 듣기를 껐어요. 화면을 누르면 다시 들어요")
+            }
+        }
+    }
     // 3분 동안 얼굴도 말도 없으면 잠든다
     private val sleepCheck = object : Runnable {
         override fun run() {
@@ -89,7 +101,7 @@ class MainActivity : ComponentActivity() {
                 now - lastActivityAt > SLEEP_AFTER_MS && now - lastFaceSeenAt > SLEEP_AFTER_MS
             ) {
                 robotState.value = RobotState.SLEEPING
-                statusText.value = "쿨쿨… 부르거나 화면을 누르면 깨요"
+                statusText.value = "쿨쿨… 화면을 누르면 깨요"
             }
             reactionHandler.postDelayed(this, 15_000)
         }
@@ -131,13 +143,17 @@ class MainActivity : ComponentActivity() {
                     // 연결은 끊지 않고 마이크만 잠시 막는다(하리 목소리를 다시 듣지 않게)
                     sonioxStt?.muted = true
                 } else if (sonioxApiKey.isNotBlank()) {
-                    // 말이 끝나면 잠깐 표정을 보여 주고 바로 다시 듣는다
-                    if (followUpAfterSpeak) {
-                        // 대답 뒤에는 호출어 없이 이어서 말할 수 있게 기다린다
-                        followUpAfterSpeak = false
-                        startFollowUp()
-                    } else {
-                        showBriefFace(afterSpeakFace, 900)
+                    // 말이 끝나면 잠깐 표정을 보여 주고, 듣기가 켜져 있으면 바로 다시 듣는다
+                    val face = afterSpeakFace
+                    robotState.value = face
+                    reactionHandler.postDelayed({
+                        if (robotState.value == face) {
+                            robotState.value = if (listeningOn.value) RobotState.LISTENING else RobotState.IDLE
+                        }
+                    }, 900)
+                    if (listeningOn.value) {
+                        statusText.value = "듣는 중이에요. 이어서 말씀하세요"
+                        restartAutoOff()
                     }
                     afterSpeakFace = RobotState.HAPPY
                     markActivity()
@@ -165,7 +181,6 @@ class MainActivity : ComponentActivity() {
         // 음성 합성이 안 되면 다른 목소리로 바꾸지 않고 시무룩한 표정으로만 알린다(이유는 상태 문구에 나온다)
         voiceManager.onSpeakFailed = {
             runOnUiThread {
-                followUpAfterSpeak = false
                 afterSpeakFace = RobotState.SAD
                 showBriefFace(RobotState.SAD, 1800)
                 // Soniox 키가 없는 기본 음성 인식 모드에서는 말없이 바로 명령을 듣는다
@@ -176,7 +191,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         // 준비되면 인사해서 목소리가 나오는지 바로 알 수 있게 한다
-        if (sonioxApiKey.isNotBlank()) voiceManager.speak("안녕하세요, 하리예요. 헤이 하리라고 불러 보세요.")
+        if (sonioxApiKey.isNotBlank()) voiceManager.speak("안녕하세요, 하리예요. 화면을 누르면 들을게요.")
 
         faceTracker = FaceTracker(this, this, onFacePosition = { x, y ->
             runOnUiThread {
@@ -240,6 +255,15 @@ class MainActivity : ComponentActivity() {
                     color = Color(0x99FFFFFF),
                     modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
                 )
+
+                // 듣기가 켜졌는지 꺼졌는지 왼쪽 위에 늘 보여 준다
+                if (sonioxApiKey.isNotBlank()) {
+                    Text(
+                        text = if (listeningOn.value) "● 듣는 중 (누르면 꺼져요)" else "○ 듣기 꺼짐 (누르면 들어요)",
+                        color = if (listeningOn.value) Color(0xCC66E08A) else Color(0x66FFFFFF),
+                        modifier = Modifier.align(Alignment.TopStart).padding(16.dp)
+                    )
+                }
 
                 TextButton(
                     onClick = { showSettings = true },
@@ -504,7 +528,7 @@ class MainActivity : ComponentActivity() {
 
     // Soniox 음성 인식을 시작한다(키가 있을 때만)
     private fun startSoniox() {
-        if (sonioxApiKey.isBlank() || !isActivityActive) return
+        if (sonioxApiKey.isBlank() || !isActivityActive || !listeningOn.value) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) return
@@ -515,6 +539,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     statusText.value = "듣는 중: $partial"
                     markActivity()
+                    restartAutoOff()
                     // 기다리는 시간이 거의 끝났는데 말하는 중이면, 말이 끝날 때까지 조금 더 기다린다
                     if (awaitingCommand && awaitingUntil - System.currentTimeMillis() < 6000) {
                         scheduleCommandTimeout(6000)
@@ -544,6 +569,13 @@ class MainActivity : ComponentActivity() {
     // Soniox가 인식한 한 문장을 처리한다
     private fun handleUtterance(utterance: String) {
         markActivity()
+        if (listeningOn.value) {
+            // 듣기가 켜져 있으면 호출어 없이 한 말도 모두 질문으로 받는다
+            restartAutoOff()
+            statusText.value = "들은 말: $utterance"
+            processUserCommand(WakeWord.match(utterance)?.command?.ifBlank { null } ?: utterance)
+            return
+        }
         if (awaitingCommand) {
             // 호출 뒤에 한 말은 호출어 없이도 명령으로 받는다
             awaitingCommand = false
@@ -575,12 +607,37 @@ class MainActivity : ComponentActivity() {
         scheduleCommandTimeout(8000)
     }
 
-    // 대화 이어가기: 대답을 마친 뒤 10초 동안은 호출어 없이 한 말도 질문으로 받는다
-    private fun startFollowUp() {
-        robotState.value = RobotState.LISTENING
-        statusText.value = "이어서 말씀하세요 (${FOLLOW_UP_MS / 1000}초 동안은 호출어 없이 돼요)"
-        awaitingCommand = true
-        scheduleCommandTimeout(FOLLOW_UP_MS)
+    // 듣기 켜기·끄기: 켜면 Soniox에 연결하고, 끄면 연결을 완전히 닫아 요금이 나가지 않게 한다
+    private fun setListening(on: Boolean, message: String? = null) {
+        listeningOn.value = on
+        reactionHandler.removeCallbacks(autoOff)
+        reactionHandler.removeCallbacks(reconnectSoniox)
+        if (on) {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+            if (robotState.value != RobotState.SPEAKING && robotState.value != RobotState.THINKING) {
+                robotState.value = RobotState.LISTENING
+            }
+            statusText.value = message ?: "듣는 중이에요. 그냥 말씀하세요 (다시 누르면 꺼져요)"
+            startSoniox()
+            restartAutoOff()
+        } else {
+            toneGenerator?.startTone(ToneGenerator.TONE_PROP_ACK, 120)
+            sonioxStt?.stop()
+            sonioxStt = null
+            awaitingCommand = false
+            // 끌 때는 하던 말과 생각도 멈춘다
+            requestSeq++
+            voiceManager.stop()
+            robotState.value = RobotState.IDLE
+            statusText.value = message ?: "듣기를 껐어요. 화면을 누르면 다시 들어요"
+        }
+    }
+
+    // 자동 끄기 시간을 처음부터 다시 잰다
+    private fun restartAutoOff() {
+        if (!listeningOn.value) return
+        reactionHandler.removeCallbacks(autoOff)
+        reactionHandler.postDelayed(autoOff, AUTO_OFF_MS)
     }
 
     // 명령 기다리기를 끝낼 시각을 다시 정한다
@@ -592,7 +649,6 @@ class MainActivity : ComponentActivity() {
 
     private fun processUserCommand(userSpeech: String) {
         val id = ++requestSeq
-        followUpAfterSpeak = false
         if (MediaCommandHandler.handleCommand(this, userSpeech)) {
             voiceManager.speak("네, 바로 재생할게요.")
             return
@@ -633,8 +689,6 @@ class MainActivity : ComponentActivity() {
                         memory.addTurn("user", userSpeech)
                         memory.addTurn("model", reply)
                         maybeUpdateProfile()
-                        // 다 읽고 나면 이어서 말할 수 있게 한다
-                        followUpAfterSpeak = spokeAny
                     }
                     voiceManager.endStream()
                     // 읽을 문장이 하나도 없었으면 생각하는 표정에서 빠져나온다
@@ -647,10 +701,14 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    // 화면을 누르면: 자고 있으면 깨고, 아니면 바로 명령을 듣는다
+    // 화면을 누르면: Soniox가 있으면 듣기를 켜고 끈다. 없으면 예전처럼 바로 명령을 듣는다
     private fun onFaceTapped() {
         val wasSleeping = robotState.value == RobotState.SLEEPING
         markActivity()
+        if (sonioxApiKey.isNotBlank()) {
+            setListening(wasSleeping || !listeningOn.value)
+            return
+        }
         if (wasSleeping) return
         if (robotState.value == RobotState.SPEAKING) {
             // 말하는 중에 누르면 말을 멈춘다
@@ -676,7 +734,7 @@ class MainActivity : ComponentActivity() {
         lastActivityAt = System.currentTimeMillis()
         if (robotState.value == RobotState.SLEEPING) {
             showBriefFace(RobotState.SURPRISED, 700)
-            statusText.value = "깼어요! 헤이 하리라고 불러 보세요"
+            statusText.value = if (sonioxApiKey.isNotBlank()) "깼어요! 화면을 누르면 들어요" else "깼어요! 헤이 하리라고 불러 보세요"
         }
     }
 
@@ -684,7 +742,8 @@ class MainActivity : ComponentActivity() {
     private fun showBriefFace(face: RobotState, durationMs: Long) {
         robotState.value = face
         reactionHandler.postDelayed({
-            if (robotState.value == face) robotState.value = RobotState.IDLE
+            // 듣기가 켜져 있으면 듣는 표정으로, 아니면 평소 표정으로 돌아간다
+            if (robotState.value == face) robotState.value = if (listeningOn.value) RobotState.LISTENING else RobotState.IDLE
         }, durationMs)
     }
 
@@ -781,6 +840,8 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         isActivityActive = false
         if (::motionSensor.isInitialized) motionSensor.stop()
+        // 앱을 벗어나면 듣기도 꺼서 Soniox 요금이 나가지 않게 한다
+        listeningOn.value = false
         sonioxStt?.stop()
         sonioxStt = null
         reactionHandler.removeCallbacksAndMessages(null)
@@ -798,8 +859,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        // 대답 뒤 호출어 없이 이어서 말할 수 있는 시간
-        private const val FOLLOW_UP_MS = 10_000L
+        // 듣기를 켜 둔 채 말이 없으면 자동으로 끄는 시간
+        private const val AUTO_OFF_MS = 60_000L
         // 처음 설치했을 때 기본 지역(설정에서 바꿀 수 있다)
         private const val DEFAULT_REGION = "경상북도 구미시"
         // 이 시간 동안 아무 반응이 없으면 잠든다
