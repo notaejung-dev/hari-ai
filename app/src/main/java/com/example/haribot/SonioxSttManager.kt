@@ -54,6 +54,13 @@ class SonioxSttManager(
                     put("sample_rate", 16000)
                     put("num_channels", 1)
                     put("language_hints", JSONArray().put("ko"))
+                    // 한국어로만 받아 적게 한다("헤이 하리"가 "HEY, HARRY"로 바뀌지 않게)
+                    put("language_hints_strict", true)
+                    // 하리 이름과 호출어를 미리 알려 주어 한글로 정확히 적게 한다
+                    put("context", JSONObject().apply {
+                        put("general", JSONArray().put(JSONObject().put("key", "assistant name").put("value", "하리")))
+                        put("terms", JSONArray().put("하리").put("헤이 하리").put("하리야"))
+                    })
                     put("enable_endpoint_detection", true)
                     put("max_endpoint_delay_ms", 800)
                 }
