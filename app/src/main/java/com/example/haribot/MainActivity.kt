@@ -62,6 +62,10 @@ class MainActivity : ComponentActivity() {
     private var requestSeq = 0
     // 말을 마친 뒤 잠깐 보여 줄 표정(대답 뒤엔 웃고, 오류 뒤엔 시무룩)
     private var afterSpeakFace = RobotState.HAPPY
+    // 대답을 마친 뒤 호출어 없이 이어서 말할 수 있게 할지(대화 이어가기)
+    private var followUpAfterSpeak = false
+    // 명령을 기다리는 시간이 끝나는 시각(말하는 중이면 조금 늘려 주기 위해 기억)
+    private var awaitingUntil = 0L
     // 마지막으로 얼굴을 본 시각과 마지막으로 무언가 반응한 시각(잠들기 판단용)
     private var lastFaceSeenAt = 0L
     private var lastActivityAt = System.currentTimeMillis()
@@ -126,7 +130,13 @@ class MainActivity : ComponentActivity() {
                     sonioxStt?.muted = true
                 } else if (sonioxApiKey.isNotBlank()) {
                     // 말이 끝나면 잠깐 표정을 보여 주고 바로 다시 듣는다
-                    showBriefFace(afterSpeakFace, 900)
+                    if (followUpAfterSpeak) {
+                        // 대답 뒤에는 호출어 없이 이어서 말할 수 있게 기다린다
+                        followUpAfterSpeak = false
+                        startFollowUp()
+                    } else {
+                        showBriefFace(afterSpeakFace, 900)
+                    }
                     afterSpeakFace = RobotState.HAPPY
                     markActivity()
                     reactionHandler.postDelayed({ sonioxStt?.muted = false }, 250)
@@ -451,6 +461,10 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     statusText.value = "듣는 중: $partial"
                     markActivity()
+                    // 기다리는 시간이 거의 끝났는데 말하는 중이면, 말이 끝날 때까지 조금 더 기다린다
+                    if (awaitingCommand && awaitingUntil - System.currentTimeMillis() < 6000) {
+                        scheduleCommandTimeout(6000)
+                    }
                 }
             },
             onUtterance = { utterance ->
@@ -504,12 +518,27 @@ class MainActivity : ComponentActivity() {
         robotState.value = RobotState.LISTENING
         statusText.value = "네, 말씀하세요"
         awaitingCommand = true
+        scheduleCommandTimeout(8000)
+    }
+
+    // 대화 이어가기: 대답을 마친 뒤 20초 동안은 호출어 없이 한 말도 질문으로 받는다
+    private fun startFollowUp() {
+        robotState.value = RobotState.LISTENING
+        statusText.value = "이어서 말씀하세요 (${FOLLOW_UP_MS / 1000}초 동안은 호출어 없이 돼요)"
+        awaitingCommand = true
+        scheduleCommandTimeout(FOLLOW_UP_MS)
+    }
+
+    // 명령 기다리기를 끝낼 시각을 다시 정한다
+    private fun scheduleCommandTimeout(delayMs: Long) {
+        awaitingUntil = System.currentTimeMillis() + delayMs
         reactionHandler.removeCallbacks(commandTimeout)
-        reactionHandler.postDelayed(commandTimeout, 8000)
+        reactionHandler.postDelayed(commandTimeout, delayMs)
     }
 
     private fun processUserCommand(userSpeech: String) {
         val id = ++requestSeq
+        followUpAfterSpeak = false
         if (MediaCommandHandler.handleCommand(this, userSpeech)) {
             voiceManager.speak("네, 바로 재생할게요.")
             return
@@ -550,6 +579,8 @@ class MainActivity : ComponentActivity() {
                         memory.addTurn("user", userSpeech)
                         memory.addTurn("model", reply)
                         maybeUpdateProfile()
+                        // 다 읽고 나면 이어서 말할 수 있게 한다
+                        followUpAfterSpeak = spokeAny
                     }
                     voiceManager.endStream()
                     // 읽을 문장이 하나도 없었으면 생각하는 표정에서 빠져나온다
@@ -713,6 +744,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        // 대답 뒤 호출어 없이 이어서 말할 수 있는 시간
+        private const val FOLLOW_UP_MS = 20_000L
         // 이 시간 동안 아무 반응이 없으면 잠든다
         private const val SLEEP_AFTER_MS = 3 * 60 * 1000L
     }
