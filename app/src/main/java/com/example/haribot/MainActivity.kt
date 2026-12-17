@@ -35,6 +35,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var motionSensor: MotionSensorManager
     private lateinit var memory: ConversationMemory
     private lateinit var calendarManager: GoogleCalendarManager
+    private var sonioxStt: SonioxSttManager? = null
+    private var sonioxApiKey: String = ""
+    // 호출 뒤 명령을 기다리는 중인지 표시
+    private var awaitingCommand = false
     private val tiltDegrees = mutableStateOf(0f)
     // 화면 아래에 보여 주는 상태 문구(들은 말·오류 확인용)
     private val statusText = mutableStateOf("헤이 하리라고 불러 보세요")
@@ -66,6 +70,7 @@ class MainActivity : ComponentActivity() {
         val eyeY = mutableStateOf(0f)
         val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
         currentApiKey = prefs.getString("gemini_key", "") ?: ""
+        sonioxApiKey = prefs.getString("soniox_key", "") ?: ""
         memory = ConversationMemory(this)
         calendarManager = GoogleCalendarManager(this)
 
@@ -83,6 +88,10 @@ class MainActivity : ComponentActivity() {
                 if (isSpeaking) {
                     robotState.value = RobotState.SPEAKING
                     stopListeningSafe()
+                    sonioxStt?.stop()
+                } else if (sonioxApiKey.isNotBlank()) {
+                    robotState.value = RobotState.IDLE
+                    mainHandler.postDelayed({ startSoniox() }, 300)
                 } else if (pendingCommandAfterSpeak) {
                     // "네, 부르셨나요?" 뒤에는 명령을 듣는다
                     pendingCommandAfterSpeak = false
@@ -133,6 +142,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var showSettings by remember { mutableStateOf(false) }
             var apiKeyInput by remember { mutableStateOf(currentApiKey) }
+            var sonioxKeyInput by remember { mutableStateOf(sonioxApiKey) }
             var selectedVoice by remember {
                 mutableStateOf(runCatching { VoicePreset.valueOf(prefs.getString("voice", VoicePreset.CALM_WOMAN.name)!!) }.getOrDefault(VoicePreset.CALM_WOMAN))
             }
@@ -171,6 +181,12 @@ class MainActivity : ComponentActivity() {
                                     label = { Text("Gemini API 키") },
                                     singleLine = true
                                 )
+                                OutlinedTextField(
+                                    value = sonioxKeyInput,
+                                    onValueChange = { sonioxKeyInput = it },
+                                    label = { Text("Soniox API 키 (음성 인식)") },
+                                    singleLine = true
+                                )
                                 TextButton(onClick = {
                                     voiceManager.speak("안녕하세요, 하리예요. 제 목소리가 들리시나요?")
                                 }) {
@@ -202,6 +218,9 @@ class MainActivity : ComponentActivity() {
                             Button(onClick = {
                                 currentApiKey = apiKeyInput.trim()
                                 voiceManager.apiKey = currentApiKey
+                                sonioxApiKey = sonioxKeyInput.trim()
+                                prefs.edit().putString("soniox_key", sonioxApiKey).apply()
+                                if (sonioxApiKey.isNotBlank()) startSoniox()
                                 prefs.edit()
                                     .putString("gemini_key", currentApiKey)
                                     .putString("voice", selectedVoice.name)
@@ -359,6 +378,54 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Soniox 음성 인식을 시작한다(키가 있을 때만)
+    private fun startSoniox() {
+        if (sonioxApiKey.isBlank() || !isActivityActive) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+        sonioxStt?.stop()
+        sonioxStt = SonioxSttManager(
+            apiKey = sonioxApiKey,
+            onPartial = { partial ->
+                runOnUiThread { statusText.value = "듣는 중: $partial" }
+            },
+            onUtterance = { utterance ->
+                runOnUiThread { handleUtterance(utterance) }
+            },
+            onStatus = { message ->
+                runOnUiThread { statusText.value = message }
+            }
+        )
+        sonioxStt?.start()
+    }
+
+    // Soniox가 인식한 한 문장을 처리한다
+    private fun handleUtterance(utterance: String) {
+        statusText.value = "들은 말: $utterance"
+        if (awaitingCommand) {
+            awaitingCommand = false
+            processUserCommand(utterance)
+            return
+        }
+        val normalized = utterance.replace(" ", "")
+        val wakeWords = listOf("헤이하리", "해이하리", "에이하리", "하리야")
+        val matched = wakeWords.firstOrNull { normalized.contains(it) }
+        if (matched != null) {
+            val afterWake = utterance
+                .replace("헤이 하리", "").replace("헤이하리", "")
+                .replace("하리야", "").trim()
+            if (afterWake.length >= 2) {
+                processUserCommand(afterWake)
+            } else {
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+                robotState.value = RobotState.LISTENING
+                statusText.value = "네, 말씀하세요"
+                awaitingCommand = true
+            }
+        }
+    }
+
     private fun processUserCommand(userSpeech: String) {
         if (MediaCommandHandler.handleCommand(this, userSpeech)) {
             voiceManager.speak("네, 바로 재생할게요.")
@@ -458,13 +525,14 @@ class MainActivity : ComponentActivity() {
         isActivityActive = true
         hideSystemBars()
         if (::motionSensor.isInitialized) motionSensor.start()
-        startWakeWordListening()
+        if (sonioxApiKey.isNotBlank()) startSoniox() else startWakeWordListening()
     }
 
     override fun onPause() {
         super.onPause()
         isActivityActive = false
         if (::motionSensor.isInitialized) motionSensor.stop()
+        sonioxStt?.stop()
         stopListeningSafe()
     }
 
