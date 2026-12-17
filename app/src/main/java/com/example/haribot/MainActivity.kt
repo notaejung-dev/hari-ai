@@ -94,6 +94,8 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        voiceManager.apiKey = currentApiKey
+
         faceTracker = FaceTracker(this, this) { x, y ->
             runOnUiThread {
                 eyeX.value = x
@@ -199,6 +201,7 @@ class MainActivity : ComponentActivity() {
                         confirmButton = {
                             Button(onClick = {
                                 currentApiKey = apiKeyInput.trim()
+                                voiceManager.apiKey = currentApiKey
                                 prefs.edit()
                                     .putString("gemini_key", currentApiKey)
                                     .putString("voice", selectedVoice.name)

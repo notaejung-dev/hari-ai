@@ -3,6 +3,10 @@ package com.example.haribot
 import android.content.Context
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.util.Base64
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -11,11 +15,11 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.*
 
-enum class VoicePreset(val label: String, val pitch: Float, val speed: Float) {
-    CALM_WOMAN("차분한 성인 여성", 1.0f, 0.92f),
-    BRIGHT_GIRL("밝은 여자 어린이", 1.38f, 1.05f),
-    GENTLE_MAN("차분한 성인 남성", 0.72f, 0.95f),
-    PLAYFUL_BOY("활기찬 남자 어린이", 1.18f, 1.08f)
+enum class VoicePreset(val label: String, val pitch: Float, val speed: Float, val geminiVoice: String) {
+    CALM_WOMAN("차분한 성인 여성", 1.0f, 0.92f, "Kore"),
+    BRIGHT_GIRL("밝고 부드러운 여성", 1.38f, 1.05f, "Aoede"),
+    GENTLE_MAN("차분한 성인 남성", 0.72f, 0.95f, "Charon"),
+    PLAYFUL_BOY("활기찬 젊은 남성", 1.18f, 1.08f, "Puck")
 }
 
 class GeminiVoiceManager(
@@ -27,6 +31,9 @@ class GeminiVoiceManager(
     private val client = OkHttpClient()
     private var tts: TextToSpeech? = null
     private var currentPreset = VoicePreset.CALM_WOMAN
+    // 제미나이 음성 합성에 쓸 API 키(메인 화면에서 넣어 준다)
+    var apiKey: String = ""
+    private var audioTrack: AudioTrack? = null
 
     init {
         tts = TextToSpeech(context) { status ->
@@ -59,8 +66,91 @@ class GeminiVoiceManager(
         tts?.setSpeechRate(preset.speed)
     }
 
+    // 제미나이 음성으로 말하고, 실패하면 기기 음성으로 대체한다
     fun speak(text: String) {
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
+        if (apiKey.isBlank()) {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
+            return
+        }
+        val bodyJson = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("parts", JSONArray().put(JSONObject().put(
+                    "text",
+                    "다음 문장을 차분하고 다정하게 한국어로 읽어줘: $text"
+                )))
+            }))
+            put("generationConfig", JSONObject().apply {
+                put("responseModalities", JSONArray().put("AUDIO"))
+                put("speechConfig", JSONObject().apply {
+                    put("voiceConfig", JSONObject().apply {
+                        put("prebuiltVoiceConfig", JSONObject().apply {
+                            put("voiceName", currentPreset.geminiVoice)
+                        })
+                    })
+                })
+            })
+        }
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/" +
+            "gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
+        val request = Request.Builder()
+            .url(url)
+            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val json = JSONObject(response.body?.string() ?: "")
+                    val data = json.getJSONArray("candidates")
+                        .getJSONObject(0).getJSONObject("content")
+                        .getJSONArray("parts").getJSONObject(0)
+                        .getJSONObject("inlineData").getString("data")
+                    playPcm(Base64.decode(data, Base64.DEFAULT))
+                } catch (_: Exception) {
+                    tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "hari_speech")
+                }
+            }
+        })
+    }
+
+    // 제미나이가 준 PCM 소리(24kHz)를 재생한다
+    private fun playPcm(pcm: ByteArray) {
+        try {
+            audioTrack?.stop()
+            audioTrack?.release()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(24000)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(pcm.size)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+            audioTrack = track
+            track.write(pcm, 0, pcm.size)
+            onSpeakingChanged(true)
+            track.play()
+            // 재생이 끝나면 말하기 종료를 알린다
+            val durationMs = (pcm.size / 2) * 1000L / 24000
+            Thread {
+                Thread.sleep(durationMs + 200)
+                onSpeakingChanged(false)
+            }.start()
+        } catch (_: Exception) {
+            onSpeakingChanged(false)
+        }
     }
 
     fun askGemini(apiKey: String, userMessage: String, history: JSONArray = JSONArray(), profile: String = "", onResult: (String) -> Unit) {
