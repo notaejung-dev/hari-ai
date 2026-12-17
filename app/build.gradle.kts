@@ -49,5 +49,7 @@ dependencies {
 
     // 제미나이 API 호출과 JSON 처리
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 구글 계정 권한 요청용 라이브러리
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
     implementation("org.json:json:20240303")
 }
