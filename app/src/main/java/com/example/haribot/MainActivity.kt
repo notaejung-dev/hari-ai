@@ -31,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var faceTracker: FaceTracker
     private lateinit var motionSensor: MotionSensorManager
     private lateinit var memory: ConversationMemory
+    private lateinit var calendarManager: GoogleCalendarManager
     private val tiltDegrees = mutableStateOf(0f)
     private var toneGenerator: ToneGenerator? = null
     private var speechRecognizer: SpeechRecognizer? = null
@@ -58,6 +59,7 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("hari_prefs", Context.MODE_PRIVATE)
         currentApiKey = prefs.getString("gemini_key", "") ?: ""
         memory = ConversationMemory(this)
+        calendarManager = GoogleCalendarManager(this)
 
         val permissionLauncher = registerForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
@@ -151,6 +153,13 @@ class MainActivity : ComponentActivity() {
                                     label = { Text("Gemini API 키") },
                                     singleLine = true
                                 )
+                                TextButton(onClick = {
+                                    calendarManager.connect { _, message ->
+                                        runOnUiThread { voiceManager.speak(message) }
+                                    }
+                                }) {
+                                    Text("구글 캘린더 연결")
+                                }
                                 TextButton(onClick = { memory.clear() }) {
                                     Text("대화 기억 지우기")
                                 }
@@ -267,6 +276,46 @@ class MainActivity : ComponentActivity() {
         if (count % 4 != 0) return
         voiceManager.updateProfile(currentApiKey, memory.loadProfile(), memory.loadTurns()) { profile ->
             memory.saveProfile(profile)
+        }
+    }
+
+    // "12월 24일 오후 2시에 백화점 가기 등록해줘" 같은 말을 해석해 캘린더에 넣는다
+    private fun tryRegisterCalendarEvent(speech: String): Boolean {
+        if (!speech.contains("등록") && !speech.contains("일정")) return false
+        val pattern = Regex("""(\d{1,2})월\s*(\d{1,2})일\s*(오전|오후)?\s*(\d{1,2})시(?:\s*(\d{1,2})분)?(?:에|로)?\s*(.+?)\s*(등록|일정)""")
+        val match = pattern.find(speech) ?: return false
+        val month = match.groupValues[1].toInt()
+        val day = match.groupValues[2].toInt()
+        var hour = match.groupValues[4].toInt()
+        if (match.groupValues[3] == "오후" && hour < 12) hour += 12
+        if (match.groupValues[3] == "오전" && hour == 12) hour = 0
+        val minute = match.groupValues[5].toIntOrNull() ?: 0
+        val title = match.groupValues[6].trim().removeSuffix("해줘").trim()
+        if (title.isBlank()) return false
+
+        val calendar = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Seoul"))
+        calendar.set(java.util.Calendar.MONTH, month - 1)
+        calendar.set(java.util.Calendar.DAY_OF_MONTH, day)
+        calendar.set(java.util.Calendar.HOUR_OF_DAY, hour)
+        calendar.set(java.util.Calendar.MINUTE, minute)
+        calendar.set(java.util.Calendar.SECOND, 0)
+        // 이미 지난 날짜면 내년으로 잡는다
+        if (calendar.timeInMillis < System.currentTimeMillis()) {
+            calendar.add(java.util.Calendar.YEAR, 1)
+        }
+        robotState.value = RobotState.THINKING
+        calendarManager.insertEvent(title, calendar.timeInMillis) { _, message ->
+            runOnUiThread { voiceManager.speak(message) }
+        }
+        return true
+    }
+
+    // 구글 권한 화면에서 돌아온 결과를 캘린더 관리자에게 넘긴다
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (::calendarManager.isInitialized) {
+            calendarManager.onActivityResult(requestCode, resultCode, data)
         }
     }
 
