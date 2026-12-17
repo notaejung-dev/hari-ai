@@ -88,6 +88,11 @@ class GeminiVoiceManager(
     @Volatile private var modelsForKey: String = ""
     @Volatile var chatModel: String = ModelPicker.DEFAULT_CHAT
         private set
+    // 이 키로 쓸 수 있는 모델 이름들(검색 모델을 고를 때 쓴다)
+    @Volatile private var availableModels: List<String> = emptyList()
+    // 마지막 검색이 어떻게 됐는지 화면에 보여 줄 문구(검색 안 한 요청이면 빈 값)
+    @Volatile var lastSearchNote: String = ""
+        private set
     // Soniox 음성 합성 모델(키로 목록을 받아 가장 새 모델을 고른다)
     @Volatile private var sonioxModelForKey: String = ""
     @Volatile var sonioxTtsModel: String = DEFAULT_SONIOX_TTS
@@ -369,6 +374,7 @@ class GeminiVoiceManager(
                     if (methods.contains("generateContent")) names.add(m.optString("name").removePrefix("models/"))
                 }
                 ModelPicker.pickChat(names)?.let { chatModel = it }
+                availableModels = names
                 modelsForKey = key
             }
         } catch (e: Exception) {
@@ -443,6 +449,10 @@ class GeminiVoiceManager(
         chatPool.execute {
             ensureModels(key)
             var searching = useSearch
+            lastSearchNote = ""
+            // 검색이 실제로 몇 번 일어났고 출처가 몇 개였는지 센다
+            var searchQueries = 0
+            var searchSources = 0
             // 검색할 때는 검색을 붙이고, 실패하면 검색 없이 다시 만든다
             fun makeBody() = JSONObject().apply {
                 put("systemInstruction", JSONObject().put(
@@ -454,14 +464,15 @@ class GeminiVoiceManager(
             for (attempt in 0..2) {
                 val full = StringBuilder()
                 val splitter = SentenceSplitter { onSentence(it) }
-                val model = if (searching) SEARCH_MODEL else chatModel
+                val model = if (searching) searchModel() else chatModel
                 try {
                     client.newCall(post("$model:streamGenerateContent?alt=sse", key, makeBody())).execute().use { res ->
                         if (!res.isSuccessful) {
                             val raw = res.body?.string() ?: ""
                             if (searching) {
                                 // 검색이 안 되면(모델 없음·한도 초과 등) 검색 없이 평소처럼 답한다
-                                onTtsStatus("검색 실패 (${res.code}): 검색 없이 대답해요")
+                                lastSearchNote = "검색 실패 (${res.code} ${errorMessage(raw).take(70)}, $model) → 검색 없이 대답"
+                                onTtsStatus(lastSearchNote)
                                 searching = false
                                 return@use
                             }
@@ -479,14 +490,26 @@ class GeminiVoiceManager(
                         while (!source.exhausted()) {
                             val line = source.readUtf8Line() ?: break
                             if (!line.startsWith("data:")) continue
-                            val text = extractText(line.removePrefix("data:").trim())
+                            val data = line.removePrefix("data:").trim()
+                            if (searching) {
+                                val (q, src) = extractGrounding(data)
+                                searchQueries = maxOf(searchQueries, q)
+                                searchSources = maxOf(searchSources, src)
+                            }
+                            val text = extractText(data)
                             if (text.isNotEmpty()) {
                                 full.append(text)
                                 splitter.add(text)
                             }
                         }
                         splitter.flush()
-                        if (full.isBlank()) onDone(null, "제미나이가 빈 대답을 보냈어요 (모델 $chatModel)")
+                        if (searching) {
+                            // 제미나이가 검색을 했는지(검색어·출처 수) 화면에 남긴다
+                            lastSearchNote = if (searchQueries > 0 || searchSources > 0)
+                                "검색 성공 (검색어 ${searchQueries}개, 출처 ${searchSources}개, $model)"
+                            else "검색 요청은 했지만 제미나이가 검색하지 않고 답했어요 ($model)"
+                        }
+                        if (full.isBlank()) onDone(null, "제미나이가 빈 대답을 보냈어요 (모델 $model)")
                         else onDone(full.toString().trim(), null)
                         return@execute
                     }
@@ -501,6 +524,48 @@ class GeminiVoiceManager(
                 }
             }
             onDone(null, "제미나이 오류: 쓸 수 있는 대화 모델을 찾지 못했어요 (모델 $chatModel)")
+        }
+    }
+
+    // 검색에 쓸 모델: 무료 등급에서 검색이 무료인 2.5 계열을 이 키가 쓸 수 있으면 그것을 쓴다.
+    // 구글이 2.5 모델을 예전 사용자에게만 열어 두어(새 키는 404), 못 쓰면 대화 모델로 검색한다.
+    // 대화 모델(3.x)은 무료 등급에서는 검색이 안 되어 오류가 나고, 결제 연결된 키에서는 한 달 5,000번까지 검색이 무료다.
+    private fun searchModel(): String =
+        listOf(SEARCH_MODEL, "gemini-2.5-flash").firstOrNull { it in availableModels } ?: chatModel
+
+    // 응답 JSON에서 검색 흔적(검색어 수, 출처 수)을 꺼낸다
+    private fun extractGrounding(json: String): Pair<Int, Int> = try {
+        val meta = JSONObject(json).optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("groundingMetadata")
+        if (meta == null) 0 to 0
+        else (meta.optJSONArray("webSearchQueries")?.length() ?: 0) to
+            (meta.optJSONArray("groundingChunks")?.length() ?: 0)
+    } catch (_: Exception) {
+        0 to 0
+    }
+
+    // 설정의 "연결 확인"에서 검색이 되는지 한 번 시험한다(구글 무료 검색 한도를 1회 쓴다)
+    private fun searchTestLine(key: String): String {
+        val model = searchModel()
+        val body = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().apply {
+                put("role", "user")
+                put("parts", JSONArray().put(JSONObject().put("text", "오늘 서울 날씨를 한 문장으로 알려줘.")))
+            }))
+            put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+        }
+        return try {
+            client.newCall(post("$model:generateContent", key, body)).execute().use { res ->
+                val raw = res.body?.string() ?: ""
+                if (!res.isSuccessful) "검색 실패($model: ${res.code} ${errorMessage(raw).take(70)})"
+                else {
+                    val (q, src) = extractGrounding(raw)
+                    if (q > 0 || src > 0) "검색 정상($model, 출처 ${src}개)"
+                    else "검색 응답은 왔지만 검색 흔적이 없어요($model)"
+                }
+            }
+        } catch (e: Exception) {
+            "검색 연결 실패(${e.javaClass.simpleName})"
         }
     }
 
@@ -560,7 +625,9 @@ class GeminiVoiceManager(
             val pcm = fetchSonioxAudio("연결 확인이에요.")
             val ttsMs = System.currentTimeMillis() - ttsStart
             val ttsLine = if (pcm != null) "음성 정상(Soniox $sonioxTtsModel · $sonioxVoice, ${ttsMs}ms)" else "음성 실패(Soniox $sonioxTtsModel)"
-            onResult("$chatLine / $ttsLine")
+            // 검색도 되는지 함께 시험한다
+            val searchLine = if (key.isBlank()) "" else " / " + searchTestLine(key)
+            onResult("$chatLine / $ttsLine$searchLine")
         }
     }
 

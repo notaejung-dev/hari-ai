@@ -62,7 +62,8 @@ class SonioxSttManager(
                         put("terms", JSONArray().put("하리").put("헤이 하리").put("하리야"))
                     })
                     put("enable_endpoint_detection", true)
-                    put("max_endpoint_delay_ms", 800)
+                    // 말 끝을 판단할 때 최대 2초까지 기다린다(말 중간에 잠깐 쉬어도 끊지 않게. 허용 500~3000ms)
+                    put("max_endpoint_delay_ms", 2000)
                 }
                 webSocket.send(config.toString())
                 startRecording(webSocket)

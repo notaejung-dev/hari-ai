@@ -155,7 +155,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }, 900)
                     if (listeningOn.value) {
-                        statusText.value = "듣는 중이에요. 이어서 말씀하세요"
+                        // 검색 결과 문구는 다음 말을 할 때까지 남겨 둔다(태정님이 확인할 수 있게)
+                        statusText.value = "듣는 중이에요. 이어서 말씀하세요" +
+                            if (searchNoteToShow.isNotBlank()) "\n$searchNoteToShow" else ""
+                        searchNoteToShow = ""
                         restartAutoOff()
                     }
                     afterSpeakFace = RobotState.HAPPY
@@ -531,13 +534,27 @@ class MainActivity : ComponentActivity() {
     }
 
     // Soniox가 인식한 한 문장을 처리한다
+    // 말을 마친 뒤에도 화면에 남길 검색 결과 문구
+    private var searchNoteToShow = ""
+    // 바로 전에 물은 말과 그 시각(끊긴 말을 이어 붙일 때 쓴다)
+    private var lastAsk = ""
+    private var lastAskAt = 0L
+
     private fun handleUtterance(utterance: String) {
         markActivity()
         if (listeningOn.value) {
             // 듣기가 켜져 있으면 호출어 없이 한 말도 모두 질문으로 받는다
             restartAutoOff()
-            statusText.value = "들은 말: $utterance"
-            processUserCommand(WakeWord.match(utterance)?.command?.ifBlank { null } ?: utterance)
+            var ask = WakeWord.match(utterance)?.command?.ifBlank { null } ?: utterance
+            // 하리가 아직 생각만 하는 중에 이어서 한 말이 오면, 말이 중간에 끊긴 것으로 보고 앞말과 합쳐 다시 묻는다
+            val now = System.currentTimeMillis()
+            if (robotState.value == RobotState.THINKING && now - lastAskAt < MERGE_WINDOW_MS && lastAsk.isNotBlank()) {
+                ask = "$lastAsk $ask"
+            }
+            lastAsk = ask
+            lastAskAt = now
+            statusText.value = "들은 말: $ask"
+            processUserCommand(ask)
             return
         }
         if (awaitingCommand) {
@@ -703,6 +720,12 @@ class MainActivity : ComponentActivity() {
                         maybeUpdateProfile()
                     }
                     voiceManager.endStream()
+                    // 검색을 했으면 성공·실패와 오류 코드를 화면 아래에 남긴다
+                    val note = voiceManager.lastSearchNote
+                    if (useSearch && note.isNotBlank() && !statusText.value.contains(note)) {
+                        statusText.value = "${statusText.value}\n$note"
+                        searchNoteToShow = note
+                    }
                     // 읽을 문장이 하나도 없었으면 생각하는 표정에서 빠져나온다
                     if (!spokeAny && error == null) {
                         statusText.value = "제미나이가 빈 대답을 보냈어요 (${voiceManager.chatModel})"
@@ -874,7 +897,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         // 듣기를 켜 둔 채 말이 없으면 자동으로 끄는 시간
         private const val AUTO_OFF_MS = 60_000L
-        // 하루 검색 한도: 구글 무료 한도(하루 500회)보다 넉넉히 낮게 잡아 요금이 나가지 않게 한다
+        // 하리가 생각하는 동안 이 시간 안에 이어서 한 말은 앞말과 합친다
+        private const val MERGE_WINDOW_MS = 8_000L
+        // 하루 검색 한도: 구글 무료 한도(2.5 모델 하루 500회, 3.x 모델 한 달 5,000회)보다 낮게 잡아 검색 요금이 나가지 않게 한다
         private const val DAILY_SEARCH_LIMIT = 100
         // 처음 설치했을 때 기본 지역(설정에서 바꿀 수 있다)
         private const val DEFAULT_REGION = "경상북도 구미시"
