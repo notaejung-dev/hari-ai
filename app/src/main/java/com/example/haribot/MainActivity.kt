@@ -45,6 +45,8 @@ class MainActivity : ComponentActivity() {
     private var isCommandMode = false
     // 호출어에 응답한 뒤 다음 말을 명령으로 듣기 위한 표시
     private var pendingCommandAfterSpeak = false
+    // 명령을 못 들었을 때 다시 듣는 횟수
+    private var commandRetryCount = 0
     private var isActivityActive = false
     private var currentApiKey: String = ""
     private lateinit var robotState: MutableState<RobotState>
@@ -236,9 +238,11 @@ class MainActivity : ComponentActivity() {
 
                         if (afterWake.length >= 2) processUserCommand(afterWake)
                         else {
-                            robotState.value = RobotState.LISTENING
-                            pendingCommandAfterSpeak = true
-                            voiceManager.speak("네, 부르셨나요?")
+                            // 효과음으로 응답하고 바로 명령을 길게 듣는다
+                            toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+                            statusText.value = "네, 말씀하세요"
+                            commandRetryCount = 0
+                            mainHandler.postDelayed({ startCommandListening() }, 350)
                         }
                     } else {
                         restartWakeWordWithDelay(300)
@@ -247,6 +251,13 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onError(error: Int) {
+                if (isCommandMode && commandRetryCount < 2) {
+                    // 못 들었으면 바로 다시 듣는다
+                    commandRetryCount++
+                    statusText.value = "다시 듣고 있어요"
+                    mainHandler.postDelayed({ startCommandListening() }, 400)
+                    return
+                }
                 statusText.value = "음성 인식 오류 코드: $error"
                 if (isCommandMode) {
                     isCommandMode = false
@@ -260,7 +271,12 @@ class MainActivity : ComponentActivity() {
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                if (!partial.isNullOrBlank()) statusText.value = "듣는 중: $partial"
+            }
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
     }
@@ -373,9 +389,15 @@ class MainActivity : ComponentActivity() {
     private fun startCommandListening() {
         isCommandMode = true
         robotState.value = RobotState.LISTENING
+        statusText.value = "듣고 있어요, 말씀하세요"
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            // 말을 시작하기까지와 문장 사이 침묵을 길게 허용한다
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 8000)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000)
         }
         try {
             speechRecognizer?.cancel()
