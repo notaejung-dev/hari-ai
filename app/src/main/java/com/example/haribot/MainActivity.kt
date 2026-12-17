@@ -17,6 +17,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -153,8 +155,28 @@ class MainActivity : ComponentActivity() {
         }
 
         voiceManager.apiKey = currentApiKey
-        // 제미나이 음성의 소리 크기를 입 모양에 넘긴다
+        // 사는 지역을 알려 주어 "여기 어디야?" 같은 질문에 답할 수 있게 한다
+        voiceManager.userRegion = prefs.getString("region", DEFAULT_REGION) ?: DEFAULT_REGION
+        // 말하기는 Soniox 한 목소리로만 한다(음성 인식과 같은 키)
+        voiceManager.sonioxKey = sonioxApiKey
+        voiceManager.sonioxVoice = prefs.getString("soniox_voice", SonioxVoices.DEFAULT) ?: SonioxVoices.DEFAULT
+        // 음성 합성 소리 크기를 입 모양에 넘긴다
         voiceManager.onMouthLevel = { level -> runOnUiThread { mouthLevel.value = level } }
+        // 음성 합성이 안 되면 다른 목소리로 바꾸지 않고 시무룩한 표정으로만 알린다(이유는 상태 문구에 나온다)
+        voiceManager.onSpeakFailed = {
+            runOnUiThread {
+                followUpAfterSpeak = false
+                afterSpeakFace = RobotState.SAD
+                showBriefFace(RobotState.SAD, 1800)
+                // Soniox 키가 없는 기본 음성 인식 모드에서는 말없이 바로 명령을 듣는다
+                if (pendingCommandAfterSpeak) {
+                    pendingCommandAfterSpeak = false
+                    mainHandler.postDelayed({ startCommandListening() }, 400)
+                }
+            }
+        }
+        // 준비되면 인사해서 목소리가 나오는지 바로 알 수 있게 한다
+        if (sonioxApiKey.isNotBlank()) voiceManager.speak("안녕하세요, 하리예요. 헤이 하리라고 불러 보세요.")
 
         faceTracker = FaceTracker(this, this, onFacePosition = { x, y ->
             runOnUiThread {
@@ -195,11 +217,13 @@ class MainActivity : ComponentActivity() {
             var showSettings by remember { mutableStateOf(false) }
             var apiKeyInput by remember { mutableStateOf(currentApiKey) }
             var sonioxKeyInput by remember { mutableStateOf(sonioxApiKey) }
+            // 사는 지역(하리가 위치를 알 수 있게)
+            var regionInput by remember { mutableStateOf(prefs.getString("region", DEFAULT_REGION) ?: DEFAULT_REGION) }
             // 연결 확인 결과(설정 창에 표시)
             var testResult by remember { mutableStateOf("") }
-            var selectedVoice by remember {
-                mutableStateOf(runCatching { VoicePreset.valueOf(prefs.getString("voice", VoicePreset.CALM_WOMAN.name)!!) }.getOrDefault(VoicePreset.CALM_WOMAN))
-            }
+            // Soniox 목소리 선택
+            var selectedVoice by remember { mutableStateOf(voiceManager.sonioxVoice) }
+            var voiceMenuOpen by remember { mutableStateOf(false) }
 
             Box(modifier = Modifier.fillMaxSize()) {
                 RobotFaceScreen(
@@ -229,7 +253,11 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = { showSettings = false },
                         title = { Text("하리 설정") },
                         text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            // 화면이 작아도 아래 항목까지 보이게 스크롤한다
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
                                 OutlinedTextField(
                                     value = apiKeyInput,
                                     onValueChange = { apiKeyInput = it },
@@ -239,18 +267,50 @@ class MainActivity : ComponentActivity() {
                                 OutlinedTextField(
                                     value = sonioxKeyInput,
                                     onValueChange = { sonioxKeyInput = it },
-                                    label = { Text("Soniox API 키 (음성 인식)") },
+                                    label = { Text("Soniox API 키 (음성 인식·말하기)") },
                                     singleLine = true
                                 )
+                                OutlinedTextField(
+                                    value = regionInput,
+                                    onValueChange = { regionInput = it },
+                                    label = { Text("사는 지역 (예: 경상북도 구미시)") },
+                                    singleLine = true
+                                )
+                                // Soniox 목소리 고르기(고르면 바로 그 목소리로 들어 볼 수 있다)
+                                Text("목소리 (Soniox)", style = MaterialTheme.typography.labelLarge)
+                                Box {
+                                    OutlinedButton(onClick = { voiceMenuOpen = true }) {
+                                        Text(SonioxVoices.labelOf(selectedVoice))
+                                    }
+                                    DropdownMenu(
+                                        expanded = voiceMenuOpen,
+                                        onDismissRequest = { voiceMenuOpen = false }
+                                    ) {
+                                        SonioxVoices.all.forEach { voice ->
+                                            DropdownMenuItem(
+                                                text = { Text(voice.label) },
+                                                onClick = {
+                                                    selectedVoice = voice.id
+                                                    voiceMenuOpen = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                                 TextButton(onClick = {
+                                    // 저장 전에도 고른 목소리와 입력한 키로 들어 본다
+                                    voiceManager.sonioxKey = sonioxKeyInput.trim()
+                                    voiceManager.sonioxVoice = selectedVoice
                                     voiceManager.speak("안녕하세요, 하리예요. 제 목소리가 들리시나요?")
                                 }) {
-                                    Text("목소리 테스트")
+                                    Text("목소리 들어 보기")
                                 }
                                 // 제미나이 대화·음성이 실제로 되는지 확인한다(입력한 키로 바로 시험)
                                 TextButton(onClick = {
                                     testResult = "확인 중…"
                                     voiceManager.apiKey = apiKeyInput.trim()
+                                    voiceManager.sonioxKey = sonioxKeyInput.trim()
+                                    voiceManager.sonioxVoice = selectedVoice
                                     voiceManager.testConnection { result ->
                                         runOnUiThread {
                                             testResult = result
@@ -260,7 +320,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 }) {
-                                    Text("제미나이 연결 확인")
+                                    Text("연결 확인 (제미나이·Soniox)")
                                 }
                                 if (testResult.isNotBlank()) {
                                     Text(testResult, style = MaterialTheme.typography.bodySmall)
@@ -275,16 +335,6 @@ class MainActivity : ComponentActivity() {
                                 TextButton(onClick = { memory.clear() }) {
                                     Text("대화 기억 지우기")
                                 }
-                                Text("목소리 선택", style = MaterialTheme.typography.labelLarge)
-                                VoicePreset.values().forEach { preset ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        RadioButton(
-                                            selected = selectedVoice == preset,
-                                            onClick = { selectedVoice = preset }
-                                        )
-                                        Text(preset.label)
-                                    }
-                                }
                             }
                         },
                         confirmButton = {
@@ -293,12 +343,16 @@ class MainActivity : ComponentActivity() {
                                 voiceManager.apiKey = currentApiKey
                                 sonioxApiKey = sonioxKeyInput.trim()
                                 prefs.edit().putString("soniox_key", sonioxApiKey).apply()
+                                voiceManager.sonioxKey = sonioxApiKey
                                 if (sonioxApiKey.isNotBlank()) startSoniox()
+                                // 사는 지역을 저장하고 바로 대답에 쓰게 한다
+                                voiceManager.userRegion = regionInput.trim()
                                 prefs.edit()
+                                    .putString("region", regionInput.trim())
                                     .putString("gemini_key", currentApiKey)
-                                    .putString("voice", selectedVoice.name)
+                                    .putString("soniox_voice", selectedVoice)
                                     .apply()
-                                voiceManager.applyVoicePreset(selectedVoice)
+                                voiceManager.sonioxVoice = selectedVoice
                                 showSettings = false
                             }) { Text("저장") }
                         },
@@ -521,7 +575,7 @@ class MainActivity : ComponentActivity() {
         scheduleCommandTimeout(8000)
     }
 
-    // 대화 이어가기: 대답을 마친 뒤 20초 동안은 호출어 없이 한 말도 질문으로 받는다
+    // 대화 이어가기: 대답을 마친 뒤 10초 동안은 호출어 없이 한 말도 질문으로 받는다
     private fun startFollowUp() {
         robotState.value = RobotState.LISTENING
         statusText.value = "이어서 말씀하세요 (${FOLLOW_UP_MS / 1000}초 동안은 호출어 없이 돼요)"
@@ -745,7 +799,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         // 대답 뒤 호출어 없이 이어서 말할 수 있는 시간
-        private const val FOLLOW_UP_MS = 20_000L
+        private const val FOLLOW_UP_MS = 10_000L
+        // 처음 설치했을 때 기본 지역(설정에서 바꿀 수 있다)
+        private const val DEFAULT_REGION = "경상북도 구미시"
         // 이 시간 동안 아무 반응이 없으면 잠든다
         private const val SLEEP_AFTER_MS = 3 * 60 * 1000L
     }
